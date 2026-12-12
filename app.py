@@ -1,5 +1,6 @@
 import html
 import re
+import secrets
 from datetime import datetime
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
@@ -18,11 +19,26 @@ SCOPES = [
     "https://www.googleapis.com/auth/drive",
 ]
 COLUMNS = {
-    "Students": ["Student_ID", "Name", "Batch", "Student_Phone", "Parent_Phone", "Created_At", "Total_Fee"],
+    "Students": ["Student_ID", "Name", "Batch", "Student_Phone", "Parent_Phone", "Created_At", "Total_Fee", "Parent_PIN"],
     "Marks": ["Date", "Student_ID", "Student_Name", "Test_Name", "Subject", "Marks_Obtained", "Total_Marks"],
     "Attendance": ["Date", "Student_ID", "Student_Name", "Status"],
     "Fees": ["Date", "Student_ID", "Student_Name", "Amount_Paid", "Note"],
 }
+BATCHES = [
+    "11th State CET Morning",
+    "11th State CET Evening",
+    "12th State CET Morning",
+    "12th State CET Evening",
+    "9th State",
+    "10th State",
+    "9th CBSE",
+    "10th CBSE",
+    "HOSTELER",
+    "11th Entrance Batch 1",
+    "11th Entrance Batch 2",
+    "12th Entrance Batch 1",
+    "12th Entrance Batch 2",
+]
 TZ = ZoneInfo("Asia/Kolkata")  # Streamlit Cloud runs in UTC, so pin the timezone
 
 
@@ -60,6 +76,7 @@ div[data-testid="stColumn"] {min-width: 0 !important;}
         font-weight:700; color:#fff;}
 .b-green {background:#16a34a;} .b-red {background:#dc2626;} .b-grey {background:#6b7280;}
 .sub {color:#6b7280; font-size:0.85rem;}
+div[role="radiogroup"] {gap:0.4rem; flex-wrap:wrap;}
 .alert-box {border:1px solid #dc2626; background:rgba(220,38,38,0.08); border-radius:0.7rem;
             padding:0.6rem; margin-top:0.4rem;}
 </style>
@@ -219,6 +236,24 @@ def fee_message(name, total, paid, remaining, received=None):
     return head + tail
 
 
+def new_pin_code():
+    return str(secrets.randbelow(900000) + 100000)  # 6 digits, never starts with 0
+
+
+def pin_for_phone(df, phone):
+    """One PIN per parent phone, so siblings share a single login."""
+    mask = (df["Parent_Phone"] == phone) & (df["Parent_PIN"].str.strip() != "")
+    existing = df.loc[mask, "Parent_PIN"]
+    return existing.iloc[0].strip() if len(existing) else new_pin_code()
+
+
+def parent_app_url():
+    try:
+        return str(st.secrets.get("parent_app_url", ""))
+    except Exception:
+        return ""
+
+
 def flash(msg):
     st.session_state["flash"] = msg
 
@@ -266,6 +301,7 @@ if "flash" in st.session_state:
     st.success(st.session_state.pop("flash"))
 
 students = load_sheet("Students")
+students = students.sort_values("Name", key=lambda c: c.str.lower(), kind="stable")
 marks = load_sheet("Marks")
 attendance = load_sheet("Attendance")
 fees = load_sheet("Fees")
@@ -276,12 +312,11 @@ today_status = dict(
     )
 )
 
-tab_students, tab_att, tab_marks, tab_fees, tab_add = st.tabs(
-    ["👥 Students", "✅ Attendance", "📝 Marks", "💰 Fees", "➕ Add"]
-)
+PAGES = ["👥 Students", "✅ Attendance", "📝 Marks", "💰 Fees", "➕ Add"]
+page = st.radio("Menu", PAGES, horizontal=True, key="page", label_visibility="collapsed")
 
 # ---- Students -------------------------------------------------------------
-with tab_students:
+if page == PAGES[0]:
     q = st.text_input("🔍 Search by name or batch", key="search_students", placeholder="e.g. Rahul or Batch A")
     shown = filter_students(students, q)
     st.caption(f"{len(shown)} of {len(students)} students")
@@ -332,13 +367,40 @@ with tab_students:
                     st.dataframe(
                         m[["Date", "Test_Name", "Subject", "Marks_Obtained", "Total_Marks", "Percent"]],
                         hide_index=True,
-                        use_container_width=True,
+                    )
+
+            with st.expander("🔑 Parent app login"):
+                pin = s["Parent_PIN"].strip()
+                if pin:
+                    st.markdown(f"Mobile: **{s['Parent_Phone']}** · PIN: **{pin}**")
+                else:
+                    st.write("PIN not set yet.")
+                if st.button("Generate / reset PIN", key=f"pin_{sid}"):
+                    new_pin = new_pin_code()
+                    ws_students = get_ws("Students")
+                    # same parent phone -> same PIN for all siblings
+                    for i in students.index[students["Parent_Phone"] == s["Parent_Phone"]]:
+                        ws_students.update_cell(int(i) + 2, 8, new_pin)  # column H = Parent_PIN
+                    st.cache_data.clear()
+                    flash(f"New PIN for {s['Parent_Phone']}: {new_pin}")
+                    st.rerun()
+                if pin:
+                    url = parent_app_url()
+                    pmsg = (
+                        f"Hello, you can now track {name}'s attendance, fees and progress in our parent app. "
+                        + (f"Link: {url} " if url else "")
+                        + f"Login with mobile number {s['Parent_Phone']} and PIN {pin}."
+                    )
+                    st.markdown(
+                        link_btn("🟢 Send login on WhatsApp", wa(s["Parent_Phone"], pmsg), "crm-wa"),
+                        unsafe_allow_html=True,
                     )
 
 # ---- Attendance -----------------------------------------------------------
-with tab_att:
+if page == PAGES[1]:
     st.subheader(f"Attendance · {today_display()}")
-    batches = sorted({b.strip() for b in students["Batch"] if b.strip()}, key=str.lower)
+    in_data = {b.strip() for b in students["Batch"] if b.strip()}
+    batches = [b for b in BATCHES if b in in_data] + sorted(in_data - set(BATCHES), key=str.lower)
     batch_pick = st.selectbox("📚 Select batch", ["All students"] + batches, key="att_batch")
     qa = st.text_input("🔍 Search name (optional)", key="search_att")
     shown_a = students
@@ -377,7 +439,7 @@ with tab_att:
                 sm.markdown(link_btn("💬 SMS", sms(s["Parent_Phone"], msg), "crm-sms", big=True), unsafe_allow_html=True)
 
 # ---- Marks entry ----------------------------------------------------------
-with tab_marks:
+if page == PAGES[2]:
     st.subheader("Add test marks")
     if students.empty:
         st.info("Add a student first.")
@@ -414,7 +476,7 @@ with tab_marks:
 
 # ---- Add student ----------------------------------------------------------
 # ---- Fees -------------------------------------------------------------------
-with tab_fees:
+if page == PAGES[3]:
     st.subheader("Fees")
     if students.empty:
         st.info("Add a student first.")
@@ -494,14 +556,14 @@ with tab_fees:
                     if ph.empty:
                         st.write("No payments yet.")
                     else:
-                        st.dataframe(ph, hide_index=True, use_container_width=True)
+                        st.dataframe(ph, hide_index=True)
 
 # ---- Add student -------------------------------------------------------------
-with tab_add:
+if page == PAGES[4]:
     st.subheader("New student")
     with st.form("student_form", clear_on_submit=True):
         name = st.text_input("Name")
-        batch = st.text_input("Batch", placeholder="Batch A")
+        batch = st.selectbox("Batch", BATCHES)
         sp = st.text_input("Student phone (10 digits)", max_chars=10)
         pp = st.text_input("Parent phone (10 digits)", max_chars=10)
         tf = st.number_input("Total fee (₹)", min_value=0.0, value=0.0, step=500.0, format="%.0f")
@@ -517,9 +579,10 @@ with tab_add:
         else:
             fresh = load_sheet("Students")
             new_id = next_student_id(fresh)
+            pin = pin_for_phone(fresh, pp.strip())
             get_ws("Students").append_row(
                 [new_id, name.strip(), batch.strip(), sp.strip(), pp.strip(),
-                 now().strftime("%Y-%m-%d %H:%M:%S"), tf],
+                 now().strftime("%Y-%m-%d %H:%M:%S"), tf, pin],
                 value_input_option="RAW",
             )
             if paid_now > 0:
@@ -528,5 +591,5 @@ with tab_add:
                     value_input_option="RAW",
                 )
             st.cache_data.clear()
-            flash(f"Added {name.strip()} as {new_id}.")
+            flash(f"Added {name.strip()} as {new_id}. Parent PIN: {pin}")
             st.rerun()
