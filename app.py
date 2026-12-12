@@ -338,8 +338,19 @@ with tab_students:
 # ---- Attendance -----------------------------------------------------------
 with tab_att:
     st.subheader(f"Attendance · {today_display()}")
-    qa = st.text_input("🔍 Search by name or batch", key="search_att")
-    shown_a = filter_students(students, qa)
+    batches = sorted({b.strip() for b in students["Batch"] if b.strip()}, key=str.lower)
+    batch_pick = st.selectbox("📚 Select batch", ["All students"] + batches, key="att_batch")
+    qa = st.text_input("🔍 Search name (optional)", key="search_att")
+    shown_a = students
+    if batch_pick != "All students":
+        shown_a = students[students["Batch"].str.strip() == batch_pick]
+    shown_a = filter_students(shown_a, qa)
+    n_p = sum(today_status.get(i) == "Present" for i in shown_a["Student_ID"])
+    n_a = sum(today_status.get(i) == "Absent" for i in shown_a["Student_ID"])
+    st.caption(
+        f"{len(shown_a)} students · ✅ {n_p} Present · ❌ {n_a} Absent · "
+        f"⏳ {len(shown_a) - n_p - n_a} Not marked"
+    )
     if students.empty:
         st.info("No students yet.")
 
