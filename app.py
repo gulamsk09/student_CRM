@@ -109,6 +109,8 @@ def get_spreadsheet():
             ws.append_row(cols)
         else:
             ws = ss.worksheet(title)
+            if ws.col_count < len(cols):
+                ws.add_cols(len(cols) - ws.col_count)
             header = ws.row_values(1)
             if not header:
                 ws.append_row(cols)
@@ -378,6 +380,10 @@ if page == PAGES[0]:
                 if st.button("Generate / reset PIN", key=f"pin_{sid}"):
                     new_pin = new_pin_code()
                     ws_students = get_ws("Students")
+                    if ws_students.col_count < 8:
+                        ws_students.add_cols(8 - ws_students.col_count)
+                    if ws_students.cell(1, 8).value != "Parent_PIN":
+                        ws_students.update_cell(1, 8, "Parent_PIN")
                     # same parent phone -> same PIN for all siblings
                     for i in students.index[students["Parent_Phone"] == s["Parent_Phone"]]:
                         ws_students.update_cell(int(i) + 2, 8, new_pin)  # column H = Parent_PIN
