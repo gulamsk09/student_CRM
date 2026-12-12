@@ -1,4 +1,5 @@
 import html
+import os
 import re
 import secrets
 from datetime import datetime
@@ -57,7 +58,26 @@ def today_display():
 # ----------------------------------------------------------------------------
 # Page + mobile-friendly styling
 # ----------------------------------------------------------------------------
-st.set_page_config(page_title="Student CRM", page_icon="🎓", layout="centered")
+INSTITUTE = "AIM IIT MEDICAL"
+_HERE = os.path.dirname(os.path.abspath(__file__))
+LOGO = next(
+    (os.path.join(_HERE, f) for f in ("logo.png", "logo.jpg", "logo.jpeg") if os.path.exists(os.path.join(_HERE, f))),
+    None,
+)
+
+
+def _page_icon():
+    if LOGO:
+        try:
+            from PIL import Image
+
+            return Image.open(LOGO)
+        except Exception:
+            pass
+    return "🎓"
+
+
+st.set_page_config(page_title=f"{INSTITUTE} - Student CRM", page_icon=_page_icon(), layout="centered")
 
 st.markdown(
     """
@@ -83,6 +103,16 @@ div[role="radiogroup"] {gap:0.4rem; flex-wrap:wrap;}
 """,
     unsafe_allow_html=True,
 )
+
+
+def header(subtitle):
+    """Logo (if logo.png is in the repo) + institute name + page subtitle."""
+    if LOGO:
+        c1, c2 = st.columns([1, 4])
+        c1.image(LOGO, width=64)
+        c2.markdown(f"## {INSTITUTE}\n{subtitle}")
+    else:
+        st.markdown(f"## 🎓 {INSTITUTE}\n{subtitle}")
 
 # ----------------------------------------------------------------------------
 # Google Sheets connection
@@ -164,16 +194,20 @@ def link_btn(label, href, cls, big=False):
     )
 
 
+def sign(msg):
+    return f"{msg}\n- {INSTITUTE}"
+
+
 def tel(phone):
     return f"tel:+91{phone}"
 
 
 def sms(phone, msg):
-    return f"sms:+91{phone}?body={quote(msg, safe='')}"
+    return f"sms:+91{phone}?body={quote(sign(msg), safe='')}"
 
 
 def wa(phone, msg):
-    return f"https://wa.me/91{phone}?text={quote(msg, safe='')}"
+    return f"https://wa.me/91{phone}?text={quote(sign(msg), safe='')}"
 
 
 def marks_for(marks_df, sid):
@@ -298,7 +332,7 @@ def badge(status):
 # ----------------------------------------------------------------------------
 # UI
 # ----------------------------------------------------------------------------
-st.title("🎓 Student & Parent CRM")
+header("Student & Parent CRM")
 if "flash" in st.session_state:
     st.success(st.session_state.pop("flash"))
 

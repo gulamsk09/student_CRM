@@ -1,3 +1,4 @@
+import os
 import re
 import time
 from datetime import datetime
@@ -24,7 +25,26 @@ COLUMNS = {
 MAX_TRIES = 5
 TZ = ZoneInfo("Asia/Kolkata")
 
-st.set_page_config(page_title="Parent Portal", page_icon="🎓", layout="centered")
+INSTITUTE = "AIM IIT MEDICAL"
+_HERE = os.path.dirname(os.path.abspath(__file__))
+LOGO = next(
+    (os.path.join(_HERE, f) for f in ("logo.png", "logo.jpg", "logo.jpeg") if os.path.exists(os.path.join(_HERE, f))),
+    None,
+)
+
+
+def _page_icon():
+    if LOGO:
+        try:
+            from PIL import Image
+
+            return Image.open(LOGO)
+        except Exception:
+            pass
+    return "🎓"
+
+
+st.set_page_config(page_title=f"{INSTITUTE} - Parent Portal", page_icon=_page_icon(), layout="centered")
 st.markdown(
     """
 <style>
@@ -32,11 +52,39 @@ st.markdown(
 .stButton > button, .stFormSubmitButton > button {width: 100%; border-radius: 0.6rem; font-weight: 600;}
 .badge {display:inline-block; padding:0.15rem 0.6rem; border-radius:999px; font-size:0.8rem;
         font-weight:700; color:#fff;}
+div[data-testid="stHorizontalBlock"] {flex-wrap: nowrap !important; gap: 0.5rem;}
+div[data-testid="stHorizontalBlock"] > div, div[data-testid="stColumn"] {min-width: 0 !important;}
 .b-green {background:#16a34a;} .b-red {background:#dc2626;} .b-grey {background:#6b7280;}
 </style>
 """,
     unsafe_allow_html=True,
 )
+
+
+def header(subtitle):
+    """Logo (if logo.png is in the repo) + institute name + page subtitle."""
+    if LOGO:
+        c1, c2 = st.columns([1, 4])
+        c1.image(LOGO, width=64)
+        c2.markdown(f"## {INSTITUTE}\n{subtitle}")
+    else:
+        st.markdown(f"## 🎓 {INSTITUTE}\n{subtitle}")
+
+
+def footer():
+    st.markdown(
+        f"""
+<div style="margin-top:2rem; padding-top:0.8rem; border-top:1px solid rgba(128,128,128,0.4);
+            font-size:0.85rem; line-height:1.6; text-align:center; opacity:0.9;">
+<b>{INSTITUTE}</b><br>
+📍 <b>Branch 1:</b> 2nd Floor, Shakambari Stationery, Nandanvan Cement Road, Nagpur<br>
+📞 <a href="tel:+918446209780">8446209780</a><br>
+📍 <b>Branch 2:</b> Vaishali Nagar Main Road, Nagpur<br>
+📞 <a href="tel:+917721002907">7721002907</a>
+</div>
+""",
+        unsafe_allow_html=True,
+    )
 
 
 # ---------------------------------------------------------------- data
@@ -94,7 +142,7 @@ except Exception as e:
 
 # ---------------------------------------------------------------- login
 def login_screen():
-    st.title("🎓 Parent Portal")
+    header("Parent Portal")
     st.caption("Track your child's attendance, fees and study progress.")
     st.session_state.setdefault("tries", 0)
 
@@ -127,6 +175,7 @@ def login_screen():
 
 if "kids" not in st.session_state:
     login_screen()
+    footer()
     st.stop()
 
 # only the logged-in parent's children are ever loaded below
@@ -264,8 +313,8 @@ def progress_view(sid):
 
 
 # ---------------------------------------------------------------- page
-top, out = st.columns([3, 1])
-top.title("🎓 Parent Portal")
+header("Parent Portal")
+_, out = st.columns([3, 1])
 if out.button("Logout"):
     st.session_state.clear()
     st.rerun()
@@ -290,3 +339,4 @@ with t_prog:
     progress_view(sid)
 
 st.caption("Data refreshes every minute.")
+footer()
