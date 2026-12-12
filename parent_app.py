@@ -1,4 +1,3 @@
-import base64
 import os
 import re
 import time
@@ -64,22 +63,12 @@ div[data-testid="stHorizontalBlock"] > div, div[data-testid="stColumn"] {min-wid
 
 def header(subtitle):
     """Logo (if logo.png is in the repo) + institute name + page subtitle."""
-    img = "<span style='font-size:2.2rem;'>🎓</span>"
     if LOGO:
-        mime = "image/png" if LOGO.lower().endswith(".png") else "image/jpeg"
-        with open(LOGO, "rb") as f:
-            b64 = base64.b64encode(f.read()).decode()
-        # fixed height, auto width, object-fit: contain -> the whole logo is always visible
-        img = (
-            f'<img src="data:{mime};base64,{b64}" '
-            'style="height:64px; width:auto; object-fit:contain; border-radius:8px;">'
-        )
-    st.markdown(
-        '<div style="display:flex; align-items:center; gap:0.8rem; margin-bottom:0.6rem;">'
-        f'{img}<div><div style="font-size:1.6rem; font-weight:800; line-height:1.15;">{INSTITUTE}</div>'
-        f'<div style="opacity:0.8;">{subtitle}</div></div></div>',
-        unsafe_allow_html=True,
-    )
+        c1, c2 = st.columns([1, 4])
+        c1.image(LOGO, width=64)
+        c2.markdown(f"## {INSTITUTE}\n{subtitle}")
+    else:
+        st.markdown(f"## 🎓 {INSTITUTE}\n{subtitle}")
 
 
 def footer():
