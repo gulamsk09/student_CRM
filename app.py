@@ -199,7 +199,8 @@ def money(x):
 
 def fee_summary(s, fees_df):
     total = num(s["Total_Fee"])
-    paid = fees_df.loc[fees_df["Student_ID"] == s["Student_ID"], "Amount_Paid"].map(num).sum()
+    rows = fees_df.loc[fees_df["Student_ID"] == s["Student_ID"], "Amount_Paid"]
+    paid = float(sum(num(x) for x in rows))  # plain Python sum: safe even when there are no rows
     return total, paid, total - paid
 
 
