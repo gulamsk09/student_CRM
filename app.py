@@ -24,7 +24,7 @@ COLUMNS = {
     "Students": ["Student_ID", "Name", "Batch", "Student_Phone", "Parent_Phone", "Created_At", "Total_Fee", "Parent_PIN", "Session"],
     "Marks": ["Date", "Student_ID", "Student_Name", "Test_Name", "Subject", "Marks_Obtained", "Total_Marks"],
     "Attendance": ["Date", "Student_ID", "Student_Name", "Status"],
-    "Fees": ["Date", "Student_ID", "Student_Name", "Amount_Paid", "Note"],
+    "Fees": ["Date", "Student_ID", "Student_Name", "Amount_Paid", "Note", "Receipt_No", "Collected_By"],
 }
 BATCHES = [
     "11th State CET Morning",
@@ -60,7 +60,7 @@ def today_display():
 # Page + mobile-friendly styling
 # ----------------------------------------------------------------------------
 INSTITUTE = "AIM IIT MEDICAL"
-SCHEMA_VERSION = 3  # bump when sheet columns change so the sheet is re-checked
+SCHEMA_VERSION = 4  # bump when sheet columns change so the sheet is re-checked
 SESSIONS = ["2026-2028", "2025-2027", "2027-2029", "2026-2027", "2025-2026"]
 _HERE = os.path.dirname(os.path.abspath(__file__))
 LOGO = next(
@@ -270,9 +270,10 @@ def fee_summary(s, fees_df):
     return total, paid, total - paid
 
 
-def fee_message(name, total, paid, remaining, received=None):
+def fee_message(name, total, paid, remaining, received=None, receipt=None):
     if received:
-        head = f"Hello, we received {money(received)} fee for your ward {name}. "
+        rc = f" (Receipt No. {receipt})" if receipt else ""
+        head = f"Hello, we received {money(received)} fee for your ward {name}{rc}. "
     else:
         head = f"Hello, fee update for your ward {name}. "
     if remaining > 0:
@@ -585,6 +586,10 @@ if page == PAGES[3]:
         with st.form("fee_form", clear_on_submit=True):
             choice = st.selectbox("Student", list(lookup_f.keys()))
             amount = st.number_input("Amount paid now (₹)", min_value=0.0, value=0.0, step=100.0, format="%.0f")
+            receipt = st.text_input("Receipt number", placeholder="e.g. 1042")
+            collected_by = st.text_input(
+                "Collected by (staff name)", value=st.session_state.get("collector", ""), placeholder="Staff name"
+            )
             note = st.text_input("Note (optional)", placeholder="Cash / UPI / Installment 1")
             pay_btn = st.form_submit_button("Add payment")
         if pay_btn:
@@ -597,21 +602,29 @@ if page == PAGES[3]:
                 st.error("Set this student's total fee first (see below).")
             elif amount > rem:
                 st.error(f"Amount is more than the remaining {money(rem)}.")
+            elif receipt.strip() and (fees["Receipt_No"].str.strip().str.lower() == receipt.strip().lower()).any():
+                st.error(f"Receipt number {receipt.strip()} is already used. Please check.")
             else:
                 get_ws("Fees").append_row(
-                    [today_iso(), sid, row["Name"], amount, note.strip()],
+                    [today_iso(), sid, row["Name"], amount, note.strip(), receipt.strip(), collected_by.strip()],
                     value_input_option="RAW",
                 )
                 st.cache_data.clear()
-                st.session_state["last_fee"] = {"sid": sid, "amount": amount}
+                st.session_state["collector"] = collected_by.strip()
+                st.session_state["last_fee"] = {
+                    "sid": sid, "amount": amount, "receipt": receipt.strip(), "by": collected_by.strip()
+                }
                 st.rerun()
 
         last = st.session_state.get("last_fee")
         if last and last["sid"] in by_id.index:
             row = by_id.loc[last["sid"]]
             total, paid, rem = fee_summary(row, fees)
-            msg = fee_message(row["Name"], total, paid, rem, received=last["amount"])
-            st.success(f"{money(last['amount'])} added for {row['Name']}. Remaining: {money(rem)}")
+            msg = fee_message(row["Name"], total, paid, rem, received=last["amount"], receipt=last.get("receipt"))
+            extra = (f" · Receipt {last['receipt']}" if last.get("receipt") else "") + (
+                f" · Collected by {last['by']}" if last.get("by") else ""
+            )
+            st.success(f"{money(last['amount'])} added for {row['Name']}. Remaining: {money(rem)}{extra}")
             c1, c2 = st.columns(2)
             c1.markdown(link_btn("💬 Send SMS", sms(row["Parent_Phone"], msg), "crm-sms", big=True), unsafe_allow_html=True)
             c2.markdown(link_btn("🟢 WhatsApp", wa(row["Parent_Phone"], msg), "crm-wa", big=True), unsafe_allow_html=True)
@@ -646,7 +659,7 @@ if page == PAGES[3]:
                 a.markdown(link_btn("💬 Remaining SMS", sms(s["Parent_Phone"], fmsg), "crm-sms"), unsafe_allow_html=True)
                 b.markdown(link_btn("🟢 WhatsApp", wa(s["Parent_Phone"], fmsg), "crm-wa"), unsafe_allow_html=True)
                 with st.expander("🧾 Payments"):
-                    ph = fees[fees["Student_ID"] == s["Student_ID"]][["Date", "Amount_Paid", "Note"]]
+                    ph = fees[fees["Student_ID"] == s["Student_ID"]][["Date", "Amount_Paid", "Receipt_No", "Collected_By", "Note"]]
                     if ph.empty:
                         st.write("No payments yet.")
                     else:
@@ -664,12 +677,20 @@ if page == PAGES[4]:
         pp = st.text_input("Parent phone (10 digits)", max_chars=10)
         tf = st.number_input("Total fee (₹)", min_value=0.0, value=0.0, step=500.0, format="%.0f")
         paid_now = st.number_input("Fee paid at admission (₹, optional)", min_value=0.0, value=0.0, step=100.0, format="%.0f")
+        adm_receipt = st.text_input("Receipt number (if fee paid)", placeholder="e.g. 1042")
+        adm_by = st.text_input(
+            "Collected by (staff name)", value=st.session_state.get("collector", ""), placeholder="Staff name"
+        )
         ok = st.form_submit_button("Add student")
     if ok:
         if not name.strip() or not batch.strip():
             st.error("Name and batch are required.")
         elif paid_now > tf:
             st.error("Paid amount cannot be more than the total fee.")
+        elif paid_now > 0 and adm_receipt.strip() and (
+            fees["Receipt_No"].str.strip().str.lower() == adm_receipt.strip().lower()
+        ).any():
+            st.error(f"Receipt number {adm_receipt.strip()} is already used. Please check.")
         elif not valid_phone(sp.strip()) or not valid_phone(pp.strip()):
             st.error("Both phone numbers must be exactly 10 digits.")
         else:
@@ -685,9 +706,10 @@ if page == PAGES[4]:
             )
             if paid_now > 0:
                 get_ws("Fees").append_row(
-                    [today_iso(), new_id, name.strip(), paid_now, "At admission"],
+                    [today_iso(), new_id, name.strip(), paid_now, "At admission", adm_receipt.strip(), adm_by.strip()],
                     value_input_option="RAW",
                 )
+            st.session_state["collector"] = adm_by.strip()
             st.cache_data.clear()
             flash(f"Added {name.strip()} as {new_id}. Parent PIN: {pin}")
             st.rerun()

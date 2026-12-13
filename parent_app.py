@@ -21,7 +21,7 @@ COLUMNS = {
     "Students": ["Student_ID", "Name", "Batch", "Student_Phone", "Parent_Phone", "Created_At", "Total_Fee", "Parent_PIN", "Session"],
     "Marks": ["Date", "Student_ID", "Student_Name", "Test_Name", "Subject", "Marks_Obtained", "Total_Marks"],
     "Attendance": ["Date", "Student_ID", "Student_Name", "Status"],
-    "Fees": ["Date", "Student_ID", "Student_Name", "Amount_Paid", "Note"],
+    "Fees": ["Date", "Student_ID", "Student_Name", "Amount_Paid", "Note", "Receipt_No", "Collected_By"],
 }
 MAX_TRIES = 5
 TZ = ZoneInfo("Asia/Kolkata")
@@ -276,7 +276,8 @@ def fees_view(kid):
         p = f.copy()
         p["Date"] = pd.to_datetime(p["Date"], errors="coerce").dt.strftime("%d-%m-%Y")
         p["Amount"] = p["Amount_Paid"].map(lambda x: money(num(x)))
-        st.dataframe(p[["Date", "Amount", "Note"]], hide_index=True)
+        p["Receipt"] = p["Receipt_No"]
+        st.dataframe(p[["Date", "Amount", "Receipt", "Note"]], hide_index=True)
 
 
 def progress_view(sid):
