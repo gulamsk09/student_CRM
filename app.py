@@ -1,3 +1,4 @@
+import base64
 import html
 import os
 import re
@@ -20,7 +21,7 @@ SCOPES = [
     "https://www.googleapis.com/auth/drive",
 ]
 COLUMNS = {
-    "Students": ["Student_ID", "Name", "Batch", "Student_Phone", "Parent_Phone", "Created_At", "Total_Fee", "Parent_PIN"],
+    "Students": ["Student_ID", "Name", "Batch", "Student_Phone", "Parent_Phone", "Created_At", "Total_Fee", "Parent_PIN", "Session"],
     "Marks": ["Date", "Student_ID", "Student_Name", "Test_Name", "Subject", "Marks_Obtained", "Total_Marks"],
     "Attendance": ["Date", "Student_ID", "Student_Name", "Status"],
     "Fees": ["Date", "Student_ID", "Student_Name", "Amount_Paid", "Note"],
@@ -59,6 +60,8 @@ def today_display():
 # Page + mobile-friendly styling
 # ----------------------------------------------------------------------------
 INSTITUTE = "AIM IIT MEDICAL"
+SCHEMA_VERSION = 3  # bump when sheet columns change so the sheet is re-checked
+SESSIONS = ["2026-2028", "2025-2027", "2027-2029", "2026-2027", "2025-2026"]
 _HERE = os.path.dirname(os.path.abspath(__file__))
 LOGO = next(
     (os.path.join(_HERE, f) for f in ("logo.png", "logo.jpg", "logo.jpeg") if os.path.exists(os.path.join(_HERE, f))),
@@ -82,7 +85,7 @@ st.set_page_config(page_title=f"{INSTITUTE} - Student CRM", page_icon=_page_icon
 st.markdown(
     """
 <style>
-.block-container {padding: 1rem 0.8rem 3rem 0.8rem; max-width: 720px;}
+.block-container {padding: 4.2rem 0.8rem 3rem 0.8rem; max-width: 720px;}
 /* keep columns side-by-side on phones (Present / Absent, SMS / WhatsApp) */
 div[data-testid="stHorizontalBlock"] {flex-wrap: nowrap !important; gap: 0.5rem;}
 div[data-testid="stHorizontalBlock"] > div,
@@ -107,12 +110,22 @@ div[role="radiogroup"] {gap:0.4rem; flex-wrap:wrap;}
 
 def header(subtitle):
     """Logo (if logo.png is in the repo) + institute name + page subtitle."""
+    img = "<span style='font-size:2.2rem;'>🎓</span>"
     if LOGO:
-        c1, c2 = st.columns([1, 4])
-        c1.image(LOGO, width=64)
-        c2.markdown(f"## {INSTITUTE}\n{subtitle}")
-    else:
-        st.markdown(f"## 🎓 {INSTITUTE}\n{subtitle}")
+        mime = "image/png" if LOGO.lower().endswith(".png") else "image/jpeg"
+        with open(LOGO, "rb") as f:
+            b64 = base64.b64encode(f.read()).decode()
+        # fixed height, auto width, object-fit: contain -> the whole logo is always visible
+        img = (
+            f'<img src="data:{mime};base64,{b64}" '
+            'style="height:64px; width:auto; object-fit:contain; border-radius:8px;">'
+        )
+    st.markdown(
+        '<div style="display:flex; align-items:center; gap:0.8rem; margin-bottom:0.6rem;">'
+        f'{img}<div><div style="font-size:1.6rem; font-weight:800; line-height:1.15;">{INSTITUTE}</div>'
+        f'<div style="opacity:0.8;">{subtitle}</div></div></div>',
+        unsafe_allow_html=True,
+    )
 
 # ----------------------------------------------------------------------------
 # Google Sheets connection
@@ -129,7 +142,7 @@ def _credentials():
 
 
 @st.cache_resource(show_spinner=False)
-def get_spreadsheet():
+def get_spreadsheet(schema_version):
     client = gspread.authorize(_credentials())
     ss = client.open(SHEET_NAME)
     existing = {ws.title for ws in ss.worksheets()}
@@ -151,7 +164,7 @@ def get_spreadsheet():
 
 
 def get_ws(title):
-    return get_spreadsheet().worksheet(title)
+    return get_spreadsheet(SCHEMA_VERSION).worksheet(title)
 
 
 @st.cache_data(ttl=60, show_spinner=False)
@@ -166,7 +179,7 @@ def load_sheet(title: str) -> pd.DataFrame:
 
 
 try:
-    get_spreadsheet()
+    get_spreadsheet(SCHEMA_VERSION)
 except Exception as e:
     st.error(
         "Could not connect to Google Sheets. Check credentials / sheet sharing.\n\n"
@@ -272,6 +285,31 @@ def fee_message(name, total, paid, remaining, received=None):
     return head + tail
 
 
+def batch_list(df):
+    in_data = {b.strip() for b in df["Batch"] if b.strip()}
+    return [b for b in BATCHES if b in in_data] + sorted(in_data - set(BATCHES), key=str.lower)
+
+
+def filter_batch(df, pick):
+    return df if pick == "All batches" else df[df["Batch"].str.strip() == pick]
+
+
+def sess(s):
+    v = s["Session"].strip()
+    return f" · Session: {html.escape(v)}" if v else ""
+
+
+def ensure_students_schema():
+    """Make sure the Students sheet has every column (e.g. Parent_PIN, Session)."""
+    ws = get_ws("Students")
+    cols = COLUMNS["Students"]
+    if ws.col_count < len(cols):
+        ws.add_cols(len(cols) - ws.col_count)
+    if len(ws.row_values(1)) < len(cols):
+        ws.update(range_name="A1", values=[cols])
+    return ws
+
+
 def new_pin_code():
     return str(secrets.randbelow(900000) + 100000)  # 6 digits, never starts with 0
 
@@ -315,8 +353,10 @@ def filter_students(df, q):
     if not q.strip():
         return df
     q = q.strip().lower()
-    mask = df["Name"].str.lower().str.contains(q, regex=False) | df["Batch"].str.lower().str.contains(
-        q, regex=False
+    mask = (
+        df["Name"].str.lower().str.contains(q, regex=False)
+        | df["Batch"].str.lower().str.contains(q, regex=False)
+        | df["Session"].str.lower().str.contains(q, regex=False)
     )
     return df[mask]
 
@@ -365,7 +405,7 @@ if page == PAGES[0]:
         with st.container(border=True):
             st.markdown(
                 f"**{html.escape(name)}** &nbsp; {badge(today_status.get(sid))}<br>"
-                f"<span class='sub'>{sid} · Batch: {html.escape(s['Batch'])}</span>",
+                f"<span class='sub'>{sid} · Batch: {html.escape(s['Batch'])}{sess(s)}</span>",
                 unsafe_allow_html=True,
             )
             if not m.empty:
@@ -413,11 +453,7 @@ if page == PAGES[0]:
                     st.write("PIN not set yet.")
                 if st.button("Generate / reset PIN", key=f"pin_{sid}"):
                     new_pin = new_pin_code()
-                    ws_students = get_ws("Students")
-                    if ws_students.col_count < 8:
-                        ws_students.add_cols(8 - ws_students.col_count)
-                    if ws_students.cell(1, 8).value != "Parent_PIN":
-                        ws_students.update_cell(1, 8, "Parent_PIN")
+                    ws_students = ensure_students_schema()
                     # same parent phone -> same PIN for all siblings
                     for i in students.index[students["Parent_Phone"] == s["Parent_Phone"]]:
                         ws_students.update_cell(int(i) + 2, 8, new_pin)  # column H = Parent_PIN
@@ -435,6 +471,20 @@ if page == PAGES[0]:
                         link_btn("🟢 Send login on WhatsApp", wa(s["Parent_Phone"], pmsg), "crm-wa"),
                         unsafe_allow_html=True,
                     )
+
+            with st.expander("✏️ Edit batch / session"):
+                cur_b = s["Batch"].strip()
+                opts = BATCHES + ([cur_b] if cur_b and cur_b not in BATCHES else [])
+                new_b = st.selectbox("Batch", opts, index=opts.index(cur_b) if cur_b in opts else 0, key=f"eb_{sid}")
+                new_s = st.text_input("Session", value=s["Session"].strip(), placeholder="2026-2028", key=f"es_{sid}")
+                if st.button("Save changes", key=f"sv_{sid}"):
+                    ws_e = ensure_students_schema()
+                    row_no = int(s.name) + 2  # +2: header row and 1-based rows
+                    ws_e.update_cell(row_no, 3, new_b)            # column C = Batch
+                    ws_e.update_cell(row_no, 9, new_s.strip())    # column I = Session
+                    st.cache_data.clear()
+                    flash(f"Updated {name}.")
+                    st.rerun()
 
 # ---- Attendance -----------------------------------------------------------
 if page == PAGES[1]:
@@ -462,7 +512,7 @@ if page == PAGES[1]:
         with st.container(border=True):
             st.markdown(
                 f"**{html.escape(name)}** &nbsp; {badge(status)}<br>"
-                f"<span class='sub'>{sid} · Batch: {html.escape(s['Batch'])}</span>",
+                f"<span class='sub'>{sid} · Batch: {html.escape(s['Batch'])}{sess(s)}</span>",
                 unsafe_allow_html=True,
             )
             p, a = st.columns(2)
@@ -484,11 +534,13 @@ if page == PAGES[2]:
     if students.empty:
         st.info("Add a student first.")
     else:
-        qm = st.text_input("🔍 Search student (name or batch)", key="search_marks")
-        lookup = {f"{r.Name} ({r.Student_ID})": r for r in filter_students(students, qm).itertuples()}
+        bm = st.selectbox("📚 Select batch", ["All batches"] + batch_list(students), key="marks_batch")
+        qm = st.text_input("🔍 Search name (optional)", key="search_marks")
+        base_m = filter_batch(students, bm)
+        lookup = {f"{r.Name} ({r.Student_ID})": r for r in filter_students(base_m, qm).itertuples()}
         if not lookup:
-            st.warning("No match found, showing all students.")
-            lookup = {f"{r.Name} ({r.Student_ID})": r for r in students.itertuples()}
+            st.warning("No match found, showing this batch's students.")
+            lookup = {f"{r.Name} ({r.Student_ID})": r for r in base_m.itertuples()}
         with st.form("marks_form", clear_on_submit=True):
             choice = st.selectbox("Student", list(lookup.keys()))
             test_name = st.text_input("Test name / Week", placeholder="Week 1 Test")
@@ -521,11 +573,13 @@ if page == PAGES[3]:
     if students.empty:
         st.info("Add a student first.")
     else:
-        qp = st.text_input("🔍 Search student (name or batch)", key="search_pay")
-        lookup_f = {f"{r.Name} ({r.Student_ID})": r.Student_ID for r in filter_students(students, qp).itertuples()}
+        bp = st.selectbox("📚 Select batch", ["All batches"] + batch_list(students), key="fees_batch")
+        qp = st.text_input("🔍 Search name (optional)", key="search_pay")
+        base_f = filter_batch(students, bp)
+        lookup_f = {f"{r.Name} ({r.Student_ID})": r.Student_ID for r in filter_students(base_f, qp).itertuples()}
         if not lookup_f:
-            st.warning("No match found, showing all students.")
-            lookup_f = {f"{r.Name} ({r.Student_ID})": r.Student_ID for r in students.itertuples()}
+            st.warning("No match found, showing this batch's students.")
+            lookup_f = {f"{r.Name} ({r.Student_ID})": r.Student_ID for r in base_f.itertuples()}
         by_id = students.set_index("Student_ID", drop=False)
 
         with st.form("fee_form", clear_on_submit=True):
@@ -604,6 +658,8 @@ if page == PAGES[4]:
     with st.form("student_form", clear_on_submit=True):
         name = st.text_input("Name")
         batch = st.selectbox("Batch", BATCHES)
+        session_pick = st.selectbox("Session", SESSIONS)
+        session_custom = st.text_input("Other session (optional)", placeholder="e.g. 2028-2030")
         sp = st.text_input("Student phone (10 digits)", max_chars=10)
         pp = st.text_input("Parent phone (10 digits)", max_chars=10)
         tf = st.number_input("Total fee (₹)", min_value=0.0, value=0.0, step=500.0, format="%.0f")
@@ -620,9 +676,11 @@ if page == PAGES[4]:
             fresh = load_sheet("Students")
             new_id = next_student_id(fresh)
             pin = pin_for_phone(fresh, pp.strip())
+            session = session_custom.strip() or session_pick
+            ensure_students_schema()
             get_ws("Students").append_row(
                 [new_id, name.strip(), batch.strip(), sp.strip(), pp.strip(),
-                 now().strftime("%Y-%m-%d %H:%M:%S"), tf, pin],
+                 now().strftime("%Y-%m-%d %H:%M:%S"), tf, pin, session],
                 value_input_option="RAW",
             )
             if paid_now > 0:

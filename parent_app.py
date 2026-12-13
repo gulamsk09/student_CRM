@@ -1,3 +1,4 @@
+import base64
 import os
 import re
 import time
@@ -17,7 +18,7 @@ SCOPES = [
     "https://www.googleapis.com/auth/drive.readonly",
 ]
 COLUMNS = {
-    "Students": ["Student_ID", "Name", "Batch", "Student_Phone", "Parent_Phone", "Created_At", "Total_Fee", "Parent_PIN"],
+    "Students": ["Student_ID", "Name", "Batch", "Student_Phone", "Parent_Phone", "Created_At", "Total_Fee", "Parent_PIN", "Session"],
     "Marks": ["Date", "Student_ID", "Student_Name", "Test_Name", "Subject", "Marks_Obtained", "Total_Marks"],
     "Attendance": ["Date", "Student_ID", "Student_Name", "Status"],
     "Fees": ["Date", "Student_ID", "Student_Name", "Amount_Paid", "Note"],
@@ -48,7 +49,7 @@ st.set_page_config(page_title=f"{INSTITUTE} - Parent Portal", page_icon=_page_ic
 st.markdown(
     """
 <style>
-.block-container {padding: 1rem 0.8rem 3rem 0.8rem; max-width: 720px;}
+.block-container {padding: 4.2rem 0.8rem 3rem 0.8rem; max-width: 720px;}
 .stButton > button, .stFormSubmitButton > button {width: 100%; border-radius: 0.6rem; font-weight: 600;}
 .badge {display:inline-block; padding:0.15rem 0.6rem; border-radius:999px; font-size:0.8rem;
         font-weight:700; color:#fff;}
@@ -63,12 +64,22 @@ div[data-testid="stHorizontalBlock"] > div, div[data-testid="stColumn"] {min-wid
 
 def header(subtitle):
     """Logo (if logo.png is in the repo) + institute name + page subtitle."""
+    img = "<span style='font-size:2.2rem;'>🎓</span>"
     if LOGO:
-        c1, c2 = st.columns([1, 4])
-        c1.image(LOGO, width=64)
-        c2.markdown(f"## {INSTITUTE}\n{subtitle}")
-    else:
-        st.markdown(f"## 🎓 {INSTITUTE}\n{subtitle}")
+        mime = "image/png" if LOGO.lower().endswith(".png") else "image/jpeg"
+        with open(LOGO, "rb") as f:
+            b64 = base64.b64encode(f.read()).decode()
+        # fixed height, auto width, object-fit: contain -> the whole logo is always visible
+        img = (
+            f'<img src="data:{mime};base64,{b64}" '
+            'style="height:64px; width:auto; object-fit:contain; border-radius:8px;">'
+        )
+    st.markdown(
+        '<div style="display:flex; align-items:center; gap:0.8rem; margin-bottom:0.6rem;">'
+        f'{img}<div><div style="font-size:1.6rem; font-weight:800; line-height:1.15;">{INSTITUTE}</div>'
+        f'<div style="opacity:0.8;">{subtitle}</div></div></div>',
+        unsafe_allow_html=True,
+    )
 
 
 def footer():
@@ -328,7 +339,7 @@ else:
 kid = kids[kids["Student_ID"] == sid].iloc[0]
 
 st.subheader(kid["Name"])
-st.caption(f"Batch: {kid['Batch']}")
+st.caption(f"Batch: {kid['Batch']}" + (f" · Session: {kid['Session']}" if kid["Session"].strip() else ""))
 
 t_att, t_fee, t_prog = st.tabs(["📅 Attendance", "💰 Fees", "📈 Progress"])
 with t_att:
