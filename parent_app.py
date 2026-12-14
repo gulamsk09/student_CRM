@@ -28,7 +28,7 @@ SCOPES = [
 COLUMNS = {
     "Students": [
         "Student_ID", "Name", "Batch", "Student_Phone", "Parent_Phone", "Created_At",
-        "Total_Fee", "Parent_PIN", "Session", "Status",
+        "Total_Fee", "Parent_PIN", "Session", "Status", "Branch",
     ],
     "Marks": ["Date", "Student_ID", "Student_Name", "Test_Name", "Subject", "Marks_Obtained", "Total_Marks"],
     "Attendance": ["Date", "Student_ID", "Student_Name", "Status"],
@@ -614,7 +614,11 @@ else:
 kid = kids[kids["Student_ID"] == sid].iloc[0]
 
 st.subheader(kid["Name"])
-st.caption(f"Batch: {kid['Batch']}" + (f" · Session: {kid['Session']}" if kid["Session"].strip() else ""))
+st.caption(
+    f"Batch: {kid['Batch']}"
+    + (f" · Session: {kid['Session']}" if kid["Session"].strip() else "")
+    + (f" · {kid['Branch']}" if kid["Branch"].strip() else "")
+)
 
 t_att, t_fee, t_prog, t_not = st.tabs(["📅 Attendance", "💰 Fees", "📈 Progress", "📢 Notices"])
 with t_att:

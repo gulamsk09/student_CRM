@@ -20,8 +20,8 @@ from gspread.utils import rowcol_to_a1
 # Config
 # ----------------------------------------------------------------------------
 INSTITUTE = "AIM IIT MEDICAL"
-SCHEMA_VERSION = 6  # bump when sheet columns change so the sheet is re-checked
-APP_VERSION = "2026-12-13 · v7"
+SCHEMA_VERSION = 7  # bump when sheet columns change so the sheet is re-checked
+APP_VERSION = "2026-12-14 · v8 (branch)"
 SHEET_NAME = "Student_CRM_DB"
 SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
@@ -30,7 +30,7 @@ SCOPES = [
 COLUMNS = {
     "Students": [
         "Student_ID", "Name", "Batch", "Student_Phone", "Parent_Phone", "Created_At",
-        "Total_Fee", "Parent_PIN", "Session", "Status",
+        "Total_Fee", "Parent_PIN", "Session", "Status", "Branch",
     ],
     "Marks": ["Date", "Student_ID", "Student_Name", "Test_Name", "Subject", "Marks_Obtained", "Total_Marks"],
     "Attendance": ["Date", "Student_ID", "Student_Name", "Status"],
@@ -56,6 +56,7 @@ BATCHES = [
     "12th Entrance Batch 1",
     "12th Entrance Batch 2",
 ]
+BRANCHES = ["Branch 1: Nandanvan, Nagpur", "Branch 2: Vaishali Nagar, Nagpur"]
 SESSIONS = ["2026-2028", "2025-2027", "2027-2029", "2026-2027", "2025-2026"]
 SOURCES = ["Walk-in", "Phone call", "Reference", "Social media", "Other"]
 ENQ_STATUS = ["New", "Follow-up", "Demo done", "Joined", "Not interested"]
@@ -343,14 +344,18 @@ def filter_students(df, q):
         return df
     q = q.strip().lower()
     mask = False
-    for col in ("Name", "Batch", "Session", "Student_ID", "Parent_Phone", "Student_Phone"):
+    for col in ("Name", "Batch", "Session", "Branch", "Student_ID", "Parent_Phone", "Student_Phone"):
         mask = mask | df[col].str.lower().str.contains(q, regex=False)
     return df[mask]
 
 
 def sess(s):
-    v = s["Session"].strip()
-    return f" · Session: {html.escape(v)}" if v else ""
+    out = ""
+    if s["Session"].strip():
+        out += f" · Session: {html.escape(s['Session'].strip())}"
+    if s["Branch"].strip():
+        out += f" · {html.escape(s['Branch'].strip())}"
+    return out
 
 
 def page_limit(key, sig, step=20):
@@ -552,15 +557,22 @@ def student_card(s, marks_df, fees_df, today_status):
                     unsafe_allow_html=True,
                 )
 
-        with st.expander("✏️ Edit batch / session / status"):
+        with st.expander("✏️ Edit batch / session / branch / status"):
             cur_b = s["Batch"].strip()
             opts = BATCHES + ([cur_b] if cur_b and cur_b not in BATCHES else [])
             new_b = st.selectbox("Batch", opts, index=opts.index(cur_b) if cur_b in opts else 0, key=f"eb_{sid}")
             new_s = st.text_input("Session", value=s["Session"].strip(), placeholder="2026-2028", key=f"es_{sid}")
+            cur_br = s["Branch"].strip()
+            br_opts = ["Not set"] + BRANCHES + ([cur_br] if cur_br and cur_br not in BRANCHES else [])
+            new_br = st.selectbox("Branch", br_opts, index=br_opts.index(cur_br) if cur_br in br_opts else 0, key=f"ebr_{sid}")
             st_opts = ["Active", "Left"]
             new_st = st.selectbox("Status", st_opts, index=1 if left else 0, key=f"est_{sid}")
             if st.button("Save changes", key=f"sv_{sid}"):
-                if update_student(sid, {"Batch": new_b, "Session": new_s.strip(), "Status": new_st}):
+                if update_student(
+                    sid,
+                    {"Batch": new_b, "Session": new_s.strip(), "Status": new_st,
+                     "Branch": "" if new_br == "Not set" else new_br},
+                ):
                     flash(f"Updated {name}.")
                     st.rerun()
 
@@ -569,16 +581,19 @@ def page_students():
     marks_df, fees_df, att = load_sheet("Marks"), load_sheet("Fees"), load_sheet("Attendance")
     today_status = dict(zip(att.loc[att["Date"] == today_iso(), "Student_ID"], att.loc[att["Date"] == today_iso(), "Status"]))
     bsel = st.selectbox("📚 Batch", ["All batches"] + batch_list(students), key="stu_batch")
+    brsel = st.selectbox("🏢 Branch", ["All branches"] + BRANCHES, key="stu_branch")
     q = st.text_input("🔍 Search name / phone / session", key="search_students", placeholder="e.g. Rahul, 98765, 2026-2028")
     show_left = st.toggle("Show students who left", key="stu_left")
     base = filter_batch(students, bsel)
+    if brsel != "All branches":
+        base = base[base["Branch"].str.strip() == brsel]
     if not show_left:
         base = base[is_active(base)]
     shown = filter_students(base, q)
     st.caption(f"{len(shown)} students")
     if students.empty:
         st.info("No students yet. Add one from the ➕ Add page.")
-    limit = page_limit("stu_limit", (bsel, q, show_left))
+    limit = page_limit("stu_limit", (bsel, brsel, q, show_left))
     for _, s in shown.head(limit).iterrows():
         student_card(s, marks_df, fees_df, today_status)
     show_more("stu_limit", len(shown), limit)
@@ -1069,6 +1084,7 @@ def page_add():
     with st.form("student_form", clear_on_submit=True):
         name = st.text_input("Name")
         batch = st.selectbox("Batch", BATCHES)
+        branch = st.selectbox("Branch", BRANCHES)
         session_pick = st.selectbox("Session", SESSIONS)
         session_custom = st.text_input("Other session (optional)", placeholder="e.g. 2028-2030")
         sp = st.text_input("Student phone (10 digits)", max_chars=10)
@@ -1106,7 +1122,7 @@ def page_add():
         ensure_students_schema()
         get_ws("Students").append_row(
             [new_id, name.strip(), batch.strip(), sp.strip(), pp.strip(),
-             now().strftime("%Y-%m-%d %H:%M:%S"), tf, pin_stored, session, "Active"],
+             now().strftime("%Y-%m-%d %H:%M:%S"), tf, pin_stored, session, "Active", branch],
             value_input_option="RAW",
         )
         if paid_now > 0:
