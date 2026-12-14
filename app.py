@@ -20,8 +20,8 @@ from gspread.utils import rowcol_to_a1
 # Config
 # ----------------------------------------------------------------------------
 INSTITUTE = "AIM IIT MEDICAL"
-SCHEMA_VERSION = 5  # bump when sheet columns change so the sheet is re-checked
-APP_VERSION = "2026-12-13 · v6"
+SCHEMA_VERSION = 6  # bump when sheet columns change so the sheet is re-checked
+APP_VERSION = "2026-12-13 · v7"
 SHEET_NAME = "Student_CRM_DB"
 SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
@@ -35,6 +35,7 @@ COLUMNS = {
     "Marks": ["Date", "Student_ID", "Student_Name", "Test_Name", "Subject", "Marks_Obtained", "Total_Marks"],
     "Attendance": ["Date", "Student_ID", "Student_Name", "Status"],
     "Fees": ["Date", "Student_ID", "Student_Name", "Amount_Paid", "Note", "Receipt_No", "Collected_By"],
+    "Notices": ["Notice_ID", "Date", "Title", "Message", "Batch", "Type", "Valid_Till"],
     "Enquiries": [
         "Enquiry_ID", "Date", "Name", "Phone", "Class_Interested", "Source",
         "Status", "Follow_Up_Date", "Notes",
@@ -59,6 +60,7 @@ SESSIONS = ["2026-2028", "2025-2027", "2027-2029", "2026-2027", "2025-2026"]
 SOURCES = ["Walk-in", "Phone call", "Reference", "Social media", "Other"]
 ENQ_STATUS = ["New", "Follow-up", "Demo done", "Joined", "Not interested"]
 ENQ_OPEN = ["New", "Follow-up", "Demo done"]
+NOTICE_TYPES = ["Notice", "Exam / Test", "Holiday", "PTM"]
 PIN_PREFIX = "pbkdf2$"
 TZ = ZoneInfo("Asia/Kolkata")  # Streamlit Cloud runs in UTC, so pin the timezone
 
@@ -284,6 +286,11 @@ def num(x):
         return float(str(x).replace(",", "").strip() or 0)
     except ValueError:
         return 0.0
+
+
+def numcol(series):
+    """Numbers from a text column. Always float, even when the column is empty."""
+    return pd.Series([num(x) for x in series], index=series.index, dtype="float64")
 
 
 def money(x):
@@ -918,6 +925,56 @@ def page_enquiries():
     show_more("enq_limit", len(view), limit)
 
 
+def page_notices():
+    st.subheader("Notices & Schedule (parents ko dikhenge)")
+    notices = load_sheet("Notices")
+    with st.form("notice_form", clear_on_submit=True):
+        ntype = st.selectbox("Type", NOTICE_TYPES)
+        title = st.text_input("Title", placeholder="e.g. Week 5 Test - Physics Ch 1-3")
+        msg = st.text_area("Message", height=100, placeholder="Syllabus, date, time, instructions...")
+        target = st.selectbox("For", ["All batches"] + BATCHES)
+        valid = st.date_input("Show until (optional)", value=None)
+        ok = st.form_submit_button("Publish notice")
+    if ok:
+        if not title.strip():
+            st.error("Title is required.")
+        else:
+            get_ws("Notices").append_row(
+                [next_id(notices, "Notice_ID", "NTC"), today_iso(), title.strip(), msg.strip(), target, ntype,
+                 valid.strftime("%Y-%m-%d") if valid else ""],
+                value_input_option="RAW",
+            )
+            st.cache_data.clear()
+            flash(f"Notice published for {target}.")
+            st.rerun()
+
+    if notices.empty:
+        st.info("No notices yet.")
+        return
+    view = notices.iloc[::-1]
+    st.caption(f"{len(view)} notices (newest first)")
+    limit = page_limit("ntc_limit", len(view))
+    for _, n in view.head(limit).iterrows():
+        nid = n["Notice_ID"]
+        with st.container(border=True):
+            until = f" · until {html.escape(n['Valid_Till'])}" if n["Valid_Till"].strip() else ""
+            st.markdown(
+                f"**{html.escape(n['Title'])}**<br><span class='sub'>{html.escape(n['Type'])} · "
+                f"{html.escape(n['Batch'])} · {html.escape(n['Date'])}{until}</span>",
+                unsafe_allow_html=True,
+            )
+            if n["Message"].strip():
+                st.write(n["Message"])
+            if st.button("🗑️ Remove", key=f"ntc_rm_{nid}"):
+                rows = find_rows("Notices", 1, nid)
+                if rows:
+                    get_ws("Notices").delete_rows(rows[0])
+                    st.cache_data.clear()
+                    flash("Notice removed.")
+                    st.rerun()
+    show_more("ntc_limit", len(view), limit)
+
+
 def page_reports():
     st.subheader("Reports")
     fees_df, att = load_sheet("Fees"), load_sheet("Attendance")
@@ -927,9 +984,9 @@ def page_reports():
 
     # ---------------- fees ----------------
     st.markdown("### 💰 Fees")
-    paid_map = fees_df.assign(_a=fees_df["Amount_Paid"].map(num)).groupby("Student_ID")["_a"].sum()
+    paid_map = fees_df.assign(_a=numcol(fees_df["Amount_Paid"])).groupby("Student_ID")["_a"].sum()
     f = students.copy()
-    f["Total"] = f["Total_Fee"].map(num)
+    f["Total"] = numcol(f["Total_Fee"])
     f["Paid"] = f["Student_ID"].map(paid_map).fillna(0.0)
     f["Pending"] = (f["Total"] - f["Paid"]).clip(lower=0)
     act = f[is_active(f)]
@@ -943,7 +1000,7 @@ def page_reports():
 
     pay = fees_df.copy()
     pay["_d"] = pd.to_datetime(pay["Date"], errors="coerce")
-    pay["_a"] = pay["Amount_Paid"].map(num)
+    pay["_a"] = numcol(pay["Amount_Paid"])
     today_ts = pd.Timestamp(now().date())
     c1, c2 = st.columns(2)
     c1.metric("Collected today", money(pay.loc[pay["_d"] == today_ts, "_a"].sum()))
@@ -1108,7 +1165,10 @@ if "flash" in st.session_state:
 students = load_sheet("Students")
 students = students.sort_values("Name", key=lambda c: c.str.lower(), kind="stable")
 
-PAGES = ["👥 Students", "✅ Attendance", "📝 Marks", "💰 Fees", "📞 Enquiries", "📊 Reports", "➕ Add", "⚙️ Settings"]
+PAGES = [
+    "👥 Students", "✅ Attendance", "📝 Marks", "💰 Fees", "📞 Enquiries",
+    "📢 Notices", "📊 Reports", "➕ Add", "⚙️ Settings",
+]
 page = st.radio("Menu", PAGES, horizontal=True, key="page", label_visibility="collapsed")
 
 {
@@ -1117,9 +1177,10 @@ page = st.radio("Menu", PAGES, horizontal=True, key="page", label_visibility="co
     PAGES[2]: page_marks,
     PAGES[3]: page_fees,
     PAGES[4]: page_enquiries,
-    PAGES[5]: page_reports,
-    PAGES[6]: page_add,
-    PAGES[7]: page_settings,
+    PAGES[5]: page_notices,
+    PAGES[6]: page_reports,
+    PAGES[7]: page_add,
+    PAGES[8]: page_settings,
 }[page]()
 
 st.caption(f"App version: {APP_VERSION}")
