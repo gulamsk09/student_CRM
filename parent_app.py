@@ -5,6 +5,7 @@ import html
 import io
 import os
 import re
+import secrets
 import threading
 import time
 from datetime import date, datetime
@@ -16,15 +17,15 @@ import gspread
 import pandas as pd
 import streamlit as st
 from google.oauth2.service_account import Credentials
+from gspread.utils import rowcol_to_a1
 from streamlit_cookies_controller import CookieController
 
 INSTITUTE = "AIM IIT MEDICAL"
-APP_VERSION = "2026-12-15 · v8 (cookie+pwa)"
+APP_VERSION = "2026-12-15 · v9 (password+cookie+pwa)"
 SHEET_NAME = "Student_CRM_DB"
-# read-only: this app can never change your data
 SCOPES = [
-    "https://www.googleapis.com/auth/spreadsheets.readonly",
-    "https://www.googleapis.com/auth/drive.readonly",
+    "https://www.googleapis.com/auth/spreadsheets",
+    "https://www.googleapis.com/auth/drive",
 ]
 COLUMNS = {
     "Students": [
@@ -209,7 +210,7 @@ except Exception as e:
 students = students.assign(PP=norm_phone(students["Parent_Phone"]))
 
 
-# ---------------------------------------------------------------- login (global lock, survives refresh)
+# ---------------------------------------------------------------- login & password helpers
 @st.cache_resource
 def _guard():
     return {"lock": threading.Lock(), "fails": {}}
@@ -249,8 +250,14 @@ def clear_fails(key):
         g["fails"].pop(key, None)
 
 
+def hash_pin(secret_text):
+    salt = secrets.token_hex(8)
+    dk = hashlib.pbkdf2_hmac("sha256", secret_text.encode(), salt.encode(), 120_000).hex()
+    return f"pbkdf2${salt}${dk}"
+
+
 def verify_pin(pin, stored):
-    """PINs are stored as salted hashes (old plain-text PINs still work until secured)."""
+    """PINs / passwords are stored as salted hashes (old plain-text PINs still work)."""
     stored = stored.strip()
     if not stored or not pin:
         return False
@@ -262,6 +269,29 @@ def verify_pin(pin, stored):
         got = hashlib.pbkdf2_hmac("sha256", pin.encode(), salt.encode(), 120_000).hex()
         return hmac.compare_digest(got, want)
     return hmac.compare_digest(stored, pin)
+
+
+def update_parent_password(parent_digits, new_secret):
+    """Update Parent_PIN for all rows matching this parent's 10-digit mobile number."""
+    ws = get_spreadsheet().worksheet("Students")
+    values = ws.get_all_values()
+    if len(values) <= 1:
+        return False
+    head = values[0]
+    phone_col = head.index("Parent_Phone") + 1
+    pin_col = head.index("Parent_PIN") + 1
+    hashed = hash_pin(new_secret)
+    updates = []
+    for row_idx, row in enumerate(values[1:], start=2):
+        raw_phone = row[phone_col - 1] if len(row) >= phone_col else ""
+        digits = re.sub(r"\D", "", raw_phone)[-10:]
+        if digits == parent_digits:
+            updates.append({"range": rowcol_to_a1(row_idx, pin_col), "values": [[hashed]]})
+    if not updates:
+        return False
+    ws.batch_update(updates)
+    st.cache_data.clear()
+    return True
 
 
 def _cookie_secret():
@@ -292,7 +322,7 @@ def login_screen():
     st.caption("Track your child's attendance, fees and study progress.")
     with st.form("login"):
         phone = st.text_input("Parent mobile number (10 digits)", max_chars=14, placeholder="9876543210")
-        pin = st.text_input("PIN", type="password", max_chars=6, placeholder="6-digit PIN")
+        pin = st.text_input("PIN or Password", type="password", max_chars=32, placeholder="6-digit PIN or your password")
         go = st.form_submit_button("Login")
     if go:
         digits = re.sub(r"\D", "", phone)[-10:]
@@ -314,7 +344,7 @@ def login_screen():
             if left == 0:
                 st.error("Too many wrong attempts. This number is locked for 15 minutes.")
             else:
-                st.error(f"Wrong mobile number or PIN. Attempts left: {left}")
+                st.error(f"Wrong mobile number or PIN/password. Attempts left: {left}")
         else:
             clear_fails(digits)
             st.session_state["kids"] = good  # only THIS parent's children
@@ -670,6 +700,27 @@ with t_prog:
     progress_view(kid)
 with t_not:
     notices_view(kid)
+
+with st.expander("🔑 Set / Change Password"):
+    st.caption("Apni pasand ka password set karein (kam se kam 4 characters).")
+    with st.form("change_pw_form", clear_on_submit=True):
+        cur_pw = st.text_input("Current PIN or Password", type="password", max_chars=32)
+        new_pw = st.text_input("New Password (min 4 characters)", type="password", max_chars=32)
+        cnf_pw = st.text_input("Confirm New Password", type="password", max_chars=32)
+        save_pw = st.form_submit_button("Update Password")
+    if save_pw:
+        cur_pw_s, new_pw_s, cnf_pw_s = cur_pw.strip(), new_pw.strip(), cnf_pw.strip()
+        if not verify_pin(cur_pw_s, kid["Parent_PIN"]):
+            st.error("Current PIN/password galat hai.")
+        elif len(new_pw_s) < 4:
+            st.error("New password kam se kam 4 characters ka hona chahiye.")
+        elif new_pw_s != cnf_pw_s:
+            st.error("New password aur Confirm password match nahi kar rahe.")
+        else:
+            if update_parent_password(kid["PP"], new_pw_s):
+                st.success("✅ Password successfully update ho gaya! Agli baar naye password se login karein.")
+            else:
+                st.error("Update nahi ho paya. Thodi der baad dubara try karein.")
 
 ask_teacher(kid)
 st.caption(f"Data refreshes every minute. · Version {APP_VERSION}")
