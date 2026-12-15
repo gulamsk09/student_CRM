@@ -22,7 +22,7 @@ from streamlit_cookies_controller import CookieController
 # ----------------------------------------------------------------------------
 INSTITUTE = "AIM IIT MEDICAL"
 SCHEMA_VERSION = 7  # bump when sheet columns change so the sheet is re-checked
-APP_VERSION = "2026-12-15 · v9 (cookie+pwa)"
+APP_VERSION = "2026-12-15 · v11 (finance-lock)"
 SHEET_NAME = "Student_CRM_DB"
 SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
@@ -204,6 +204,55 @@ def admin_gate():
 
 
 admin_gate()
+
+
+# ----------------------------------------------------------------------------
+# Restricted section login (Fees & Reports)
+# ----------------------------------------------------------------------------
+def _finance_password():
+    try:
+        return str(st.secrets.get("finance_password", ""))
+    except Exception:
+        return ""
+
+
+def finance_gate(section_name):
+    pw = _finance_password()
+    if not pw:
+        st.error(
+            'Fees & Reports password set nahi hai. Streamlit Cloud → Settings → Secrets me '
+            'yeh line add karein:\n\nfinance_password = "your-finance-password"'
+        )
+        return False
+
+    if st.session_state.get("finance_ok"):
+        c1, c2 = st.columns([3, 1])
+        c1.subheader(section_name)
+        if c2.button("🔒 Lock", key=f"lock_fin_{section_name}"):
+            st.session_state["finance_ok"] = False
+            st.rerun()
+        return True
+
+    if st.session_state.get("fin_tries", 0) >= 5:
+        st.error("Too many wrong attempts. Close this tab and try again later.")
+        return False
+
+    st.subheader(f"🔒 {section_name} - Restricted Access")
+    st.caption("Is section ko dekhne ke liye Fees & Reports password dalein.")
+    with st.form(f"fin_login_{section_name}"):
+        entered = st.text_input("Fees & Reports Password", type="password")
+        go = st.form_submit_button("Unlock")
+    if go:
+        if hmac.compare_digest(entered.encode(), pw.encode()):
+            st.session_state["finance_ok"] = True
+            st.session_state["fin_tries"] = 0
+            st.rerun()
+        else:
+            st.session_state["fin_tries"] = st.session_state.get("fin_tries", 0) + 1
+            time.sleep(1.5)
+            st.error("Galat password.")
+    return False
+
 
 # ----------------------------------------------------------------------------
 # Google Sheets connection
@@ -494,7 +543,7 @@ def parent_app_url():
 # ----------------------------------------------------------------------------
 # Pages
 # ----------------------------------------------------------------------------
-def student_card(s, marks_df, fees_df, today_status):
+def student_card(s, marks_df, today_status):
     sid, name = s["Student_ID"], s["Name"]
     left = s["Status"].strip().lower() == "left"
     m = marks_for(marks_df, sid)
@@ -514,16 +563,6 @@ def student_card(s, marks_df, fees_df, today_status):
         b1, b2 = st.columns(2)
         b1.markdown(link_btn("💬 SMS", sms(s["Parent_Phone"], msg), "crm-sms"), unsafe_allow_html=True)
         b2.markdown(link_btn("🟢 WhatsApp", wa(s["Parent_Phone"], msg), "crm-wa"), unsafe_allow_html=True)
-
-        total, paid, rem = fee_summary(s, fees_df)
-        if total > 0:
-            st.markdown(f"💰 Fee: **{money(total)}** · Paid: **{money(paid)}** · Remaining: **{money(rem)}**")
-            fmsg = fee_message(name, total, paid, rem)
-            f1, f2 = st.columns(2)
-            f1.markdown(link_btn("💰 Fee SMS", sms(s["Parent_Phone"], fmsg), "crm-sms"), unsafe_allow_html=True)
-            f2.markdown(link_btn("💰 Fee WhatsApp", wa(s["Parent_Phone"], fmsg), "crm-wa"), unsafe_allow_html=True)
-        else:
-            st.caption("Fee not set (💰 Fees page me set karein)")
 
         with st.expander("📞 Call"):
             st.markdown(
@@ -596,7 +635,7 @@ def student_card(s, marks_df, fees_df, today_status):
 
 
 def page_students():
-    marks_df, fees_df, att = load_sheet("Marks"), load_sheet("Fees"), load_sheet("Attendance")
+    marks_df, att = load_sheet("Marks"), load_sheet("Attendance")
     today_status = dict(zip(att.loc[att["Date"] == today_iso(), "Student_ID"], att.loc[att["Date"] == today_iso(), "Status"]))
     bsel = st.selectbox("📚 Batch", ["All batches"] + batch_list(students), key="stu_batch")
     brsel = st.selectbox("🏢 Branch", ["All branches"] + BRANCHES, key="stu_branch")
@@ -613,7 +652,7 @@ def page_students():
         st.info("No students yet. Add one from the ➕ Add page.")
     limit = page_limit("stu_limit", (bsel, brsel, q, show_left))
     for _, s in shown.head(limit).iterrows():
-        student_card(s, marks_df, fees_df, today_status)
+        student_card(s, marks_df, today_status)
     show_more("stu_limit", len(shown), limit)
 
 
@@ -751,7 +790,8 @@ def page_marks():
 
 
 def page_fees():
-    st.subheader("Fees")
+    if not finance_gate("Fees"):
+        return
     if students.empty:
         st.info("Add a student first.")
         return
@@ -1009,7 +1049,8 @@ def page_notices():
 
 
 def page_reports():
-    st.subheader("Reports")
+    if not finance_gate("Reports"):
+        return
     fees_df, att = load_sheet("Fees"), load_sheet("Attendance")
     if students.empty:
         st.info("No students yet.")
