@@ -15,13 +15,14 @@ import pandas as pd
 import streamlit as st
 from google.oauth2.service_account import Credentials
 from gspread.utils import rowcol_to_a1
+from streamlit_cookies_controller import CookieController
 
 # ----------------------------------------------------------------------------
 # Config
 # ----------------------------------------------------------------------------
 INSTITUTE = "AIM IIT MEDICAL"
 SCHEMA_VERSION = 7  # bump when sheet columns change so the sheet is re-checked
-APP_VERSION = "2026-12-14 · v8 (branch)"
+APP_VERSION = "2026-12-15 · v9 (cookie+pwa)"
 SHEET_NAME = "Student_CRM_DB"
 SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
@@ -100,6 +101,12 @@ def _page_icon():
 
 
 st.set_page_config(page_title=f"{INSTITUTE} - Student CRM", page_icon=_page_icon(), layout="centered")
+cookies = CookieController()
+
+st.markdown(
+    '<link rel="manifest" href="/app/static/manifest.json">',
+    unsafe_allow_html=True,
+)
 
 st.markdown(
     """
@@ -157,11 +164,20 @@ def _admin_password():
         return ""
 
 
+def _admin_token(pw):
+    return hmac.new(pw.encode(), b"aim-admin-session", hashlib.sha256).hexdigest()
+
+
 def admin_gate():
+    pw = _admin_password()
+    if pw and not st.session_state.get("admin_ok"):
+        saved = cookies.get("aim_admin_auth")
+        if saved and hmac.compare_digest(str(saved), _admin_token(pw)):
+            st.session_state["admin_ok"] = True
+
     if st.session_state.get("admin_ok"):
         return
     header("Admin login")
-    pw = _admin_password()
     if not pw:
         st.error(
             "Admin password is not set. Add this line in Streamlit Cloud → Settings → Secrets "
@@ -178,6 +194,8 @@ def admin_gate():
         if hmac.compare_digest(entered.encode(), pw.encode()):
             st.session_state["admin_ok"] = True
             st.session_state["login_tries"] = 0
+            cookies.set("aim_admin_auth", _admin_token(pw), max_age=30 * 86400)
+            time.sleep(0.5)
             st.rerun()
         st.session_state["login_tries"] = st.session_state.get("login_tries", 0) + 1
         time.sleep(1.5)  # slows down guessing
@@ -1172,7 +1190,9 @@ top, out = st.columns([4, 1])
 with top:
     header("Student & Parent CRM")
 if out.button("Logout"):
+    cookies.remove("aim_admin_auth")
     st.session_state.clear()
+    time.sleep(0.5)
     st.rerun()
 
 if "flash" in st.session_state:
