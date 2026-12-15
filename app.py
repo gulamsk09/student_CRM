@@ -21,8 +21,8 @@ from streamlit_cookies_controller import CookieController
 # Config
 # ----------------------------------------------------------------------------
 INSTITUTE = "AIM IIT MEDICAL"
-SCHEMA_VERSION = 7  # bump when sheet columns change so the sheet is re-checked
-APP_VERSION = "2026-12-15 · v11 (finance-lock)"
+SCHEMA_VERSION = 8  # Config worksheet included
+APP_VERSION = "2026-12-15 · v14 (plain-sheet-pw)"
 SHEET_NAME = "Student_CRM_DB"
 SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
@@ -41,6 +41,7 @@ COLUMNS = {
         "Enquiry_ID", "Date", "Name", "Phone", "Class_Interested", "Source",
         "Status", "Follow_Up_Date", "Notes",
     ],
+    "Config": ["Key", "Value", "Updated_At"],
 }
 BATCHES = [
     "11th State CET Morning",
@@ -207,54 +208,6 @@ admin_gate()
 
 
 # ----------------------------------------------------------------------------
-# Restricted section login (Fees & Reports)
-# ----------------------------------------------------------------------------
-def _finance_password():
-    try:
-        return str(st.secrets.get("finance_password", ""))
-    except Exception:
-        return ""
-
-
-def finance_gate(section_name):
-    pw = _finance_password()
-    if not pw:
-        st.error(
-            'Fees & Reports password set nahi hai. Streamlit Cloud → Settings → Secrets me '
-            'yeh line add karein:\n\nfinance_password = "your-finance-password"'
-        )
-        return False
-
-    if st.session_state.get("finance_ok"):
-        c1, c2 = st.columns([3, 1])
-        c1.subheader(section_name)
-        if c2.button("🔒 Lock", key=f"lock_fin_{section_name}"):
-            st.session_state["finance_ok"] = False
-            st.rerun()
-        return True
-
-    if st.session_state.get("fin_tries", 0) >= 5:
-        st.error("Too many wrong attempts. Close this tab and try again later.")
-        return False
-
-    st.subheader(f"🔒 {section_name} - Restricted Access")
-    st.caption("Is section ko dekhne ke liye Fees & Reports password dalein.")
-    with st.form(f"fin_login_{section_name}"):
-        entered = st.text_input("Fees & Reports Password", type="password")
-        go = st.form_submit_button("Unlock")
-    if go:
-        if hmac.compare_digest(entered.encode(), pw.encode()):
-            st.session_state["finance_ok"] = True
-            st.session_state["fin_tries"] = 0
-            st.rerun()
-        else:
-            st.session_state["fin_tries"] = st.session_state.get("fin_tries", 0) + 1
-            time.sleep(1.5)
-            st.error("Galat password.")
-    return False
-
-
-# ----------------------------------------------------------------------------
 # Google Sheets connection
 # ----------------------------------------------------------------------------
 def _credentials():
@@ -312,6 +265,88 @@ except Exception as e:
         f"Details: {e}"
     )
     st.stop()
+
+
+# ----------------------------------------------------------------------------
+# Dynamic Finance Password (stored in plain text in Google Sheet -> Config)
+# ----------------------------------------------------------------------------
+def _default_finance_password() -> str:
+    try:
+        return str(st.secrets.get("finance_password", "")).strip()
+    except Exception:
+        return ""
+
+
+def get_finance_password() -> str:
+    """Checks Google Sheet 'Config' tab first, falls back to Streamlit Secrets."""
+    cfg = load_sheet("Config")
+    match = cfg[cfg["Key"].str.strip() == "finance_password"]
+    if not match.empty and match.iloc[0]["Value"].strip():
+        return match.iloc[0]["Value"].strip()
+    return _default_finance_password()
+
+
+def save_finance_password_to_sheet(new_pw: str):
+    """Saves plain password directly into Google Sheet 'Config' worksheet."""
+    clean_pw = new_pw.strip()
+    ts = now().strftime("%Y-%m-%d %H:%M:%S")
+    ws = get_ws("Config")
+    vals = ws.col_values(1)
+    target_row = next((i + 1 for i, v in enumerate(vals) if i > 0 and v.strip() == "finance_password"), None)
+    if target_row:
+        ws.update(range_name=f"B{target_row}:C{target_row}", values=[[clean_pw, ts]])
+    else:
+        ws.append_row(["finance_password", clean_pw, ts], value_input_option="RAW")
+    st.cache_data.clear()
+
+
+def finance_gate(section_name):
+    pw = get_finance_password()
+    if not pw:
+        st.warning("Abhi tak Fees & Reports ka password set nahi hai. Neeche naya password set karein:")
+        with st.form("init_fin_pw"):
+            p1 = st.text_input("New Fees & Reports Password", type="password")
+            p2 = st.text_input("Confirm Password", type="password")
+            if st.form_submit_button("Set Password"):
+                if len(p1.strip()) < 4:
+                    st.error("Password kam se kam 4 characters ka hona chahiye.")
+                elif p1 != p2:
+                    st.error("Dono passwords match nahi kar rahe.")
+                else:
+                    save_finance_password_to_sheet(p1.strip())
+                    st.session_state["finance_ok"] = True
+                    flash("Fees & Reports password Google Sheet me save ho gaya!")
+                    st.rerun()
+        return False
+
+    if st.session_state.get("finance_ok"):
+        c1, c2 = st.columns([3, 1])
+        c1.subheader(section_name)
+        if c2.button("🔒 Lock", key=f"lock_fin_{section_name}"):
+            st.session_state["finance_ok"] = False
+            st.rerun()
+        return True
+
+    if st.session_state.get("fin_tries", 0) >= 5:
+        st.error("Too many wrong attempts. Close this tab and try again later.")
+        return False
+
+    st.subheader(f"🔒 {section_name} - Restricted Access")
+    st.caption("Is section ko dekhne ke liye Fees & Reports password dalein.")
+    with st.form(f"fin_login_{section_name}"):
+        entered = st.text_input("Fees & Reports Password", type="password")
+        go = st.form_submit_button("Unlock")
+    if go:
+        if hmac.compare_digest(entered.encode(), pw.encode()):
+            st.session_state["finance_ok"] = True
+            st.session_state["fin_tries"] = 0
+            st.rerun()
+        else:
+            st.session_state["fin_tries"] = st.session_state.get("fin_tries", 0) + 1
+            time.sleep(1.5)
+            st.error("Galat password.")
+    return False
+
 
 # ----------------------------------------------------------------------------
 # Helpers
@@ -1202,6 +1237,28 @@ def page_add():
 
 def page_settings():
     st.subheader("Settings")
+
+    st.markdown("**🔑 Change Fees & Reports Password**")
+    cur_saved = get_finance_password()
+    with st.form("change_fin_pw_form", clear_on_submit=True):
+        cur_pw = st.text_input("Current password", type="password") if cur_saved else ""
+        new_pw = st.text_input("New password", type="password")
+        cnf_pw = st.text_input("Confirm new password", type="password")
+        save_pw = st.form_submit_button("Update Password")
+    if save_pw:
+        if cur_saved and not hmac.compare_digest(cur_pw.encode(), cur_saved.encode()):
+            st.error("Current password galat hai.")
+        elif len(new_pw.strip()) < 4:
+            st.error("Naya password kam se kam 4 characters ka rakhein.")
+        elif new_pw != cnf_pw:
+            st.error("Naya password aur confirm password match nahi kar rahe.")
+        else:
+            save_finance_password_to_sheet(new_pw.strip())
+            st.session_state["finance_ok"] = False
+            flash("Password update ho gaya! Ab naye password se Fees & Reports unlock karein.")
+            st.rerun()
+
+    st.markdown("---")
     st.markdown("**🔒 Secure old PINs**")
     plain = students[(students["Parent_PIN"].str.strip() != "") & (~students["Parent_PIN"].map(is_hashed))]
     phones = sorted(set(plain["Parent_Phone"]))
@@ -1216,6 +1273,7 @@ def page_settings():
         st.cache_data.clear()
         flash("Old PINs are now stored securely. Parents can keep using the same PIN.")
         st.rerun()
+
     st.markdown("**🔄 Refresh data**")
     st.caption("Data is cached for 60 seconds. Use this if you edited the Google Sheet by hand.")
     if st.button("Refresh now"):
