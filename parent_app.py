@@ -16,9 +16,10 @@ import gspread
 import pandas as pd
 import streamlit as st
 from google.oauth2.service_account import Credentials
+from streamlit_cookies_controller import CookieController
 
 INSTITUTE = "AIM IIT MEDICAL"
-APP_VERSION = "2026-12-13 · v7"
+APP_VERSION = "2026-12-15 · v8 (cookie+pwa)"
 SHEET_NAME = "Student_CRM_DB"
 # read-only: this app can never change your data
 SCOPES = [
@@ -58,6 +59,12 @@ def _page_icon():
 
 
 st.set_page_config(page_title=f"{INSTITUTE} - Parent Portal", page_icon=_page_icon(), layout="centered")
+cookies = CookieController()
+
+st.markdown(
+    '<link rel="manifest" href="/app/static/manifest.json">',
+    unsafe_allow_html=True,
+)
 st.markdown(
     """
 <style>
@@ -257,6 +264,29 @@ def verify_pin(pin, stored):
     return hmac.compare_digest(stored, pin)
 
 
+def _cookie_secret():
+    raw = _secret("cookie_secret") or str(
+        dict(st.secrets.get("gcp_service_account", {})).get("private_key_id", "aim-parent-fallback")
+    )
+    return raw.encode()
+
+
+def make_parent_token(kid_ids):
+    payload = ",".join(kid_ids)
+    sig = hmac.new(_cookie_secret(), payload.encode(), hashlib.sha256).hexdigest()
+    return f"{payload}|{sig}"
+
+
+def read_parent_token(token):
+    if not token or "|" not in str(token):
+        return None
+    payload, sig = str(token).rsplit("|", 1)
+    want = hmac.new(_cookie_secret(), payload.encode(), hashlib.sha256).hexdigest()
+    if hmac.compare_digest(sig, want) and payload:
+        return [x for x in payload.split(",") if x]
+    return None
+
+
 def login_screen():
     header("Parent Portal")
     st.caption("Track your child's attendance, fees and study progress.")
@@ -288,9 +318,16 @@ def login_screen():
         else:
             clear_fails(digits)
             st.session_state["kids"] = good  # only THIS parent's children
+            cookies.set("aim_parent_auth", make_parent_token(good), max_age=30 * 86400)
+            time.sleep(0.5)
             st.rerun()
     ask_teacher()
 
+
+if "kids" not in st.session_state:
+    saved_kids = read_parent_token(cookies.get("aim_parent_auth"))
+    if saved_kids:
+        st.session_state["kids"] = saved_kids
 
 if "kids" not in st.session_state:
     login_screen()
@@ -302,7 +339,9 @@ kids = students[
     students["Student_ID"].isin(st.session_state["kids"]) & (students["Status"].str.strip().str.lower() != "left")
 ]
 if kids.empty:
+    cookies.remove("aim_parent_auth")
     st.session_state.clear()
+    time.sleep(0.5)
     st.rerun()
 
 marks_all = load_sheet("Marks")
@@ -602,7 +641,9 @@ top, out = st.columns([3, 1])
 with top:
     header("Parent Portal")
 if out.button("Logout"):
+    cookies.remove("aim_parent_auth")
     st.session_state.clear()
+    time.sleep(0.5)
     st.rerun()
 
 names = {f"{r.Name} ({r.Batch})": r.Student_ID for r in kids.itertuples()}
