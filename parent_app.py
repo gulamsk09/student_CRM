@@ -3,12 +3,13 @@ import hashlib
 import hmac
 import html
 import io
+import json
 import os
+import random
 import re
-import secrets
 import threading
 import time
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
@@ -17,15 +18,15 @@ import gspread
 import pandas as pd
 import streamlit as st
 from google.oauth2.service_account import Credentials
-from gspread.utils import rowcol_to_a1
-from streamlit_cookies_controller import CookieController
 
 INSTITUTE = "AIM IIT MEDICAL"
-APP_VERSION = "2026-12-15 · v9 (password+cookie+pwa)"
+APP_VERSION = "2026-12-15 · v9 (exams)"
 SHEET_NAME = "Student_CRM_DB"
+# This app now WRITES exam attempts and exam results (it needs edit access to the sheet).
+# It only ever appends/updates rows in Attempts and Marks.
 SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
-    "https://www.googleapis.com/auth/drive",
+    "https://www.googleapis.com/auth/drive.readonly",
 ]
 COLUMNS = {
     "Students": [
@@ -36,6 +37,15 @@ COLUMNS = {
     "Attendance": ["Date", "Student_ID", "Student_Name", "Status"],
     "Fees": ["Date", "Student_ID", "Student_Name", "Amount_Paid", "Note", "Receipt_No", "Collected_By"],
     "Notices": ["Notice_ID", "Date", "Title", "Message", "Batch", "Type", "Valid_Till"],
+    "Exams": [
+        "Exam_ID", "Title", "Subject", "Batch", "Start_At", "End_At", "Duration_Min", "Status",
+        "Marks_Per_Q", "Negative", "Show_Answers", "Max_Violations", "Require_Selfie", "Created_At",
+    ],
+    "Questions": ["Question_ID", "Exam_ID", "Question", "A", "B", "C", "D", "Correct", "Marks"],
+    "Attempts": [
+        "Attempt_ID", "Exam_ID", "Student_ID", "Student_Name", "Started_At", "Submitted_At", "Status",
+        "Score", "Total", "Violations", "Violation_Log", "Answers", "Selfie_Start",
+    ],
 }
 MAX_TRIES = 5
 LOCK_SECONDS = 15 * 60
@@ -60,12 +70,6 @@ def _page_icon():
 
 
 st.set_page_config(page_title=f"{INSTITUTE} - Parent Portal", page_icon=_page_icon(), layout="centered")
-cookies = CookieController()
-
-st.markdown(
-    '<link rel="manifest" href="/app/static/manifest.json">',
-    unsafe_allow_html=True,
-)
 st.markdown(
     """
 <style>
@@ -181,6 +185,25 @@ def load_sheet(title: str) -> pd.DataFrame:
     return df[cols]
 
 
+def get_ws(title):
+    return get_spreadsheet().worksheet(title)
+
+
+def find_rows(title, col_idx, value):
+    """1-based sheet rows whose column `col_idx` equals `value`, searched live in the sheet."""
+    vals = get_ws(title).col_values(col_idx)
+    return [i + 1 for i, v in enumerate(vals) if i > 0 and v.strip() == str(value).strip()]
+
+
+def update_cells(title, row, updates):
+    from gspread.utils import rowcol_to_a1
+
+    cols = COLUMNS[title]
+    get_ws(title).batch_update(
+        [{"range": rowcol_to_a1(row, cols.index(k) + 1), "values": [[v]]} for k, v in updates.items()]
+    )
+
+
 def num(x):
     try:
         return float(str(x).replace(",", "").strip() or 0)
@@ -210,7 +233,7 @@ except Exception as e:
 students = students.assign(PP=norm_phone(students["Parent_Phone"]))
 
 
-# ---------------------------------------------------------------- login & password helpers
+# ---------------------------------------------------------------- login (global lock, survives refresh)
 @st.cache_resource
 def _guard():
     return {"lock": threading.Lock(), "fails": {}}
@@ -250,14 +273,8 @@ def clear_fails(key):
         g["fails"].pop(key, None)
 
 
-def hash_pin(secret_text):
-    salt = secrets.token_hex(8)
-    dk = hashlib.pbkdf2_hmac("sha256", secret_text.encode(), salt.encode(), 120_000).hex()
-    return f"pbkdf2${salt}${dk}"
-
-
 def verify_pin(pin, stored):
-    """PINs / passwords are stored as salted hashes (old plain-text PINs still work)."""
+    """PINs are stored as salted hashes (old plain-text PINs still work until secured)."""
     stored = stored.strip()
     if not stored or not pin:
         return False
@@ -271,58 +288,12 @@ def verify_pin(pin, stored):
     return hmac.compare_digest(stored, pin)
 
 
-def update_parent_password(parent_digits, new_secret):
-    """Update Parent_PIN for all rows matching this parent's 10-digit mobile number."""
-    ws = get_spreadsheet().worksheet("Students")
-    values = ws.get_all_values()
-    if len(values) <= 1:
-        return False
-    head = values[0]
-    phone_col = head.index("Parent_Phone") + 1
-    pin_col = head.index("Parent_PIN") + 1
-    hashed = hash_pin(new_secret)
-    updates = []
-    for row_idx, row in enumerate(values[1:], start=2):
-        raw_phone = row[phone_col - 1] if len(row) >= phone_col else ""
-        digits = re.sub(r"\D", "", raw_phone)[-10:]
-        if digits == parent_digits:
-            updates.append({"range": rowcol_to_a1(row_idx, pin_col), "values": [[hashed]]})
-    if not updates:
-        return False
-    ws.batch_update(updates)
-    st.cache_data.clear()
-    return True
-
-
-def _cookie_secret():
-    raw = _secret("cookie_secret") or str(
-        dict(st.secrets.get("gcp_service_account", {})).get("private_key_id", "aim-parent-fallback")
-    )
-    return raw.encode()
-
-
-def make_parent_token(kid_ids):
-    payload = ",".join(kid_ids)
-    sig = hmac.new(_cookie_secret(), payload.encode(), hashlib.sha256).hexdigest()
-    return f"{payload}|{sig}"
-
-
-def read_parent_token(token):
-    if not token or "|" not in str(token):
-        return None
-    payload, sig = str(token).rsplit("|", 1)
-    want = hmac.new(_cookie_secret(), payload.encode(), hashlib.sha256).hexdigest()
-    if hmac.compare_digest(sig, want) and payload:
-        return [x for x in payload.split(",") if x]
-    return None
-
-
 def login_screen():
     header("Parent Portal")
     st.caption("Track your child's attendance, fees and study progress.")
     with st.form("login"):
         phone = st.text_input("Parent mobile number (10 digits)", max_chars=14, placeholder="9876543210")
-        pin = st.text_input("PIN or Password", type="password", max_chars=32, placeholder="6-digit PIN or your password")
+        pin = st.text_input("PIN", type="password", max_chars=6, placeholder="6-digit PIN")
         go = st.form_submit_button("Login")
     if go:
         digits = re.sub(r"\D", "", phone)[-10:]
@@ -344,20 +315,13 @@ def login_screen():
             if left == 0:
                 st.error("Too many wrong attempts. This number is locked for 15 minutes.")
             else:
-                st.error(f"Wrong mobile number or PIN/password. Attempts left: {left}")
+                st.error(f"Wrong mobile number or PIN. Attempts left: {left}")
         else:
             clear_fails(digits)
             st.session_state["kids"] = good  # only THIS parent's children
-            cookies.set("aim_parent_auth", make_parent_token(good), max_age=30 * 86400)
-            time.sleep(0.5)
             st.rerun()
     ask_teacher()
 
-
-if "kids" not in st.session_state:
-    saved_kids = read_parent_token(cookies.get("aim_parent_auth"))
-    if saved_kids:
-        st.session_state["kids"] = saved_kids
 
 if "kids" not in st.session_state:
     login_screen()
@@ -369,9 +333,7 @@ kids = students[
     students["Student_ID"].isin(st.session_state["kids"]) & (students["Status"].str.strip().str.lower() != "left")
 ]
 if kids.empty:
-    cookies.remove("aim_parent_auth")
     st.session_state.clear()
-    time.sleep(0.5)
     st.rerun()
 
 marks_all = load_sheet("Marks")
@@ -666,14 +628,515 @@ def notices_view(kid):
                 st.write(r["Message"])
 
 
+# ---------------------------------------------------------------- exams (with proctoring)
+FINAL_STATES = ("Submitted", "Auto-submitted", "Expired")
+exams_all = load_sheet("Exams")
+questions_all = load_sheet("Questions")
+attempts_all = load_sheet("Attempts")
+
+PROCTOR_HTML = '<div id="aim-pill"></div><button id="aim-fs" type="button">⛶ Fullscreen</button>'
+PROCTOR_CSS = """
+#aim-pill{position:fixed;top:3.4rem;right:.5rem;z-index:100000;background:#111827;color:#fff;
+  padding:6px 12px;border-radius:999px;font:700 14px/1.2 sans-serif;box-shadow:0 2px 8px rgba(0,0,0,.4)}
+#aim-pill.warn{background:#b91c1c}
+#aim-fs{position:fixed;top:3.4rem;left:.5rem;z-index:100000;background:#2563eb;color:#fff;border:0;
+  padding:6px 10px;border-radius:999px;font:600 13px sans-serif}
+"""
+# Runs in the exam page. Reports tab/app switches, leaving fullscreen, copy/paste/right-click,
+# devtools / print shortcuts, and tells Python when the time is over.
+PROCTOR_JS = """
+export default function(component) {
+  const { data, setTriggerValue } = component;
+  const pill = document.getElementById('aim-pill');
+  const fsBtn = document.getElementById('aim-fs');
+  const endAt = Date.now() + data.remaining_ms;
+  const S = { q: [], away: null, hidden: false, fs: false, last: {}, up: false, ft: null };
+
+  const fmt = (ms) => {
+    const s = Math.max(0, Math.floor(ms / 1000));
+    const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), r = s % 60;
+    return (h ? h + ':' : '') + String(m).padStart(2, '0') + ':' + String(r).padStart(2, '0');
+  };
+  const paint = () => {
+    if (!pill) return;
+    const left = endAt - Date.now();
+    const lim = data.max > 0 ? '/' + data.max : '';
+    pill.textContent = '⏱ ' + fmt(left) + '  ⚠ ' + data.viol + lim;
+    pill.className = (data.viol > 0 || left < 60000) ? 'warn' : '';
+    if (left <= 0 && !S.up) { S.up = true; setTriggerValue('timeup', true); }
+  };
+  const flush = () => { if (S.q.length) setTriggerValue('violations', S.q.splice(0)); };
+  const push = (type, extra) => {
+    const now = Date.now();
+    if (S.last[type] && now - S.last[type] < 1500) return;
+    S.last[type] = now;
+    S.q.push(Object.assign({ type: type }, extra || {}));
+    clearTimeout(S.ft);
+    S.ft = setTimeout(flush, 600);
+  };
+  const back = () => {
+    if (S.away === null) return;
+    const secs = Math.round((Date.now() - S.away) / 1000);
+    const type = S.hidden ? 'tab_switch' : 'window_blur';
+    S.away = null; S.hidden = false;
+    if (secs >= 1) push(type, { secs: secs });
+  };
+
+  const onVis = () => {
+    if (document.hidden) { if (S.away === null) S.away = Date.now(); S.hidden = true; }
+    else { back(); }
+  };
+  const onBlur = () => { setTimeout(() => { if (!document.hasFocus() && S.away === null) { S.away = Date.now(); S.hidden = false; } }, 250); };
+  const onFocus = () => { if (!document.hidden) back(); };
+  const onFs = () => {
+    const on = !!document.fullscreenElement;
+    if (S.fs && !on) push('exit_fullscreen');
+    S.fs = on;
+  };
+  const stop = (type) => (e) => { e.preventDefault(); push(type); };
+  const onCopy = stop('copy_paste'), onCtx = stop('right_click');
+  const onKey = (e) => {
+    const k = (e.key || '').toLowerCase();
+    const mod = e.ctrlKey || e.metaKey;
+    if (k === 'f12' || (mod && e.shiftKey && ['i', 'j', 'c'].includes(k))) { e.preventDefault(); push('devtools_key'); }
+    else if (mod && ['c', 'v', 'x', 'a', 'p', 's', 'u'].includes(k)) { e.preventDefault(); push('shortcut_' + k); }
+    else if (k === 'printscreen') { push('print_screen'); }
+  };
+
+  document.addEventListener('visibilitychange', onVis);
+  window.addEventListener('blur', onBlur);
+  window.addEventListener('focus', onFocus);
+  document.addEventListener('fullscreenchange', onFs);
+  ['copy', 'cut', 'paste'].forEach((n) => document.addEventListener(n, onCopy));
+  document.addEventListener('contextmenu', onCtx);
+  document.addEventListener('keydown', onKey, true);
+  if (fsBtn) fsBtn.onclick = () => { const el = document.documentElement; if (el.requestFullscreen) el.requestFullscreen().catch(() => {}); };
+  paint();
+  const tick = setInterval(paint, 1000);
+  window.__aimProctorTest = { push: push, flush: flush };  // used only by automated tests
+
+  return () => {
+    clearInterval(tick); clearTimeout(S.ft);
+    document.removeEventListener('visibilitychange', onVis);
+    window.removeEventListener('blur', onBlur);
+    window.removeEventListener('focus', onFocus);
+    document.removeEventListener('fullscreenchange', onFs);
+    ['copy', 'cut', 'paste'].forEach((n) => document.removeEventListener(n, onCopy));
+    document.removeEventListener('contextmenu', onCtx);
+    document.removeEventListener('keydown', onKey, true);
+  };
+}
+"""
+proctor = (
+    st.components.v2.component(
+        "aim_proctor", html=PROCTOR_HTML, css=PROCTOR_CSS, js=PROCTOR_JS, isolate_styles=False
+    )
+    if hasattr(st.components, "v2")
+    else None
+)
+
+
+def parse_dt(s):
+    s = (s or "").strip()
+    for f in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
+        try:
+            return datetime.strptime(s, f).replace(tzinfo=TZ)
+        except ValueError:
+            pass
+    return None
+
+
+def attempt_deadline(ex, started_str):
+    """Server-side end time: start + duration, but never later than the exam window's end."""
+    started = parse_dt(started_str) or datetime.now(TZ)
+    end = started + timedelta(minutes=int(num(ex["Duration_Min"]) or 60))
+    win_end = parse_dt(ex["End_At"])
+    return min(end, win_end) if win_end else end
+
+
+def exam_state(ex, att):
+    now_dt = datetime.now(TZ)
+    if att is not None:
+        if att["Status"] in FINAL_STATES:
+            return "done"
+        return "running" if now_dt < attempt_deadline(ex, att["Started_At"]) else "expired"
+    start, end = parse_dt(ex["Start_At"]), parse_dt(ex["End_At"])
+    if start and now_dt < start:
+        return "upcoming"
+    if end and now_dt > end:
+        return "missed"
+    return "live"
+
+
+def thumb_b64(img_bytes):
+    """Small selfie thumbnail (a few KB) so it fits in one Google Sheet cell."""
+    try:
+        from PIL import Image
+
+        im = Image.open(io.BytesIO(img_bytes)).convert("RGB")
+        im.thumbnail((180, 180))
+        buf = io.BytesIO()
+        im.save(buf, "JPEG", quality=45)
+        s = base64.b64encode(buf.getvalue()).decode()
+        return s if len(s) < 45000 else ""
+    except Exception:
+        return ""
+
+
+def log_text(viol):
+    parts = []
+    for v in viol:
+        t = v["type"] + (f"({v['secs']}s)" if v.get("secs") else "")
+        parts.append(f"{t}@{v.get('time', '')}")
+    return "; ".join(parts)[:3000]
+
+
+def exam_questions(exam_id):
+    q = questions_all[questions_all["Exam_ID"] == exam_id]
+    return q.set_index("Question_ID", drop=False)
+
+
+def shuffled_orders(exam_id, sid, qs):
+    """Same student always gets the same order; different students get different orders."""
+    rnd = random.Random(f"{exam_id}|{sid}")
+    ids = list(qs["Question_ID"])
+    rnd.shuffle(ids)
+    opts = {}
+    for qid in ids:
+        letters = [l for l in "ABCD" if str(qs.loc[qid, l]).strip()]
+        rnd.shuffle(letters)
+        opts[qid] = letters
+    return ids, opts
+
+
+def score_attempt(ex, qs, answers):
+    per = num(ex["Marks_Per_Q"]) or 1.0
+    neg = num(ex["Negative"])
+    score = total = 0.0
+    right = wrong = skipped = 0
+    for qid, q in qs.iterrows():
+        m = num(q["Marks"]) or per
+        total += m
+        a = answers.get(qid)
+        if not a:
+            skipped += 1
+        elif a == q["Correct"].strip().upper():
+            score += m
+            right += 1
+        else:
+            score -= neg
+            wrong += 1
+    return score, total, right, wrong, skipped
+
+
+def persist_violations(S):
+    rows = find_rows("Attempts", 1, S["aid"])
+    if rows:
+        update_cells("Attempts", rows[0], {"Violations": len(S["viol"]), "Violation_Log": log_text(S["viol"])})
+
+
+def start_attempt(kid, ex, selfie_b64):
+    aid = f"{ex['Exam_ID']}-{kid['Student_ID']}"
+    if find_rows("Attempts", 1, aid):  # one attempt only, checked live in the sheet
+        return None
+    started = datetime.now(TZ).strftime("%Y-%m-%d %H:%M:%S")
+    get_ws("Attempts").append_row(
+        [aid, ex["Exam_ID"], kid["Student_ID"], kid["Name"], started, "", "Started", "", "", 0, "", "", selfie_b64],
+        value_input_option="RAW",
+    )
+    st.cache_data.clear()
+    return aid, started
+
+
+def begin_run(kid, ex, aid, started_str, resumed=False):
+    qs = exam_questions(ex["Exam_ID"])
+    ids, opts = shuffled_orders(ex["Exam_ID"], kid["Student_ID"], qs)
+    deadline = attempt_deadline(ex, started_str).timestamp()
+    S = {
+        "aid": aid, "sid": kid["Student_ID"], "exam": ex.to_dict() if hasattr(ex, "to_dict") else dict(ex),
+        "order": ids, "opts": opts, "idx": 0, "answers": {}, "viol": [], "deadline": deadline, "confirm": False,
+    }
+    if resumed:  # the page was reloaded / reopened: answers on screen are gone, and it is recorded
+        S["viol"].append({"type": "page_reload", "time": datetime.now(TZ).strftime("%H:%M:%S")})
+        st.session_state["exam_run"] = S
+        persist_violations(S)
+    st.session_state["exam_run"] = S
+
+
+def finish_exam(S, reason):
+    ex = S["exam"]
+    qs = exam_questions(ex["Exam_ID"])
+    rows = find_rows("Attempts", 1, S["aid"])
+    live = get_ws("Attempts").row_values(rows[0]) if rows else []
+    if rows and (live + [""] * 7)[6] not in FINAL_STATES:
+        score, total, right, wrong, skipped = score_attempt(ex, qs, S["answers"])
+        status = "Auto-submitted" if reason else "Submitted"
+        log = log_text(S["viol"]) + (f" | {reason}" if reason else "")
+        update_cells(
+            "Attempts", rows[0],
+            {
+                "Submitted_At": datetime.now(TZ).strftime("%Y-%m-%d %H:%M:%S"), "Status": status,
+                "Score": score, "Total": total, "Violations": len(S["viol"]), "Violation_Log": log[:3000],
+                "Answers": json.dumps({k: v for k, v in S["answers"].items() if v}),
+            },
+        )
+        kid = students[students["Student_ID"] == S["sid"]].iloc[0]
+        get_ws("Marks").append_row(
+            [datetime.now(TZ).strftime("%Y-%m-%d"), S["sid"], kid["Name"], ex["Title"], ex["Subject"], max(score, 0), total],
+            value_input_option="RAW",
+        )
+    st.cache_data.clear()
+    st.session_state.pop("exam_run", None)
+    st.session_state["exam_done"] = {"aid": S["aid"], "exam": ex, "reason": reason}
+    st.rerun()
+
+
+def expire_attempt(att):
+    rows = find_rows("Attempts", 1, att["Attempt_ID"])
+    if rows:
+        update_cells("Attempts", rows[0], {"Status": "Expired", "Score": 0, "Submitted_At": datetime.now(TZ).strftime("%Y-%m-%d %H:%M:%S")})
+        st.cache_data.clear()
+
+
+def result_view(att, ex):
+    score, total = num(att["Score"]), num(att["Total"])
+    pct = (max(score, 0) / total * 100) if total else 0
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Score", f"{score:g}/{total:g}")
+    c2.metric("Percent", f"{pct:.0f}%")
+    c3.metric("Violations", int(num(att["Violations"])))
+    if att["Status"] == "Auto-submitted":
+        st.warning("This exam was submitted automatically (time over or too many violations).")
+    if att["Status"] == "Expired":
+        st.error("Time ended before the exam was submitted.")
+        return
+    if str(ex["Show_Answers"]).strip().lower() != "yes":
+        st.caption("Correct answers are not shown for this exam.")
+        return
+    qs = exam_questions(ex["Exam_ID"])
+    try:
+        given = json.loads(att["Answers"] or "{}")
+    except ValueError:
+        given = {}
+    rows = []
+    for i, (qid, q) in enumerate(qs.iterrows(), start=1):
+        mine, right = given.get(qid, ""), q["Correct"].strip().upper()
+        rows.append(
+            {
+                "#": i, "Question": q["Question"],
+                "Your answer": f"{mine}. {q[mine]}" if mine else "—",
+                "Correct answer": f"{right}. {q[right]}" if right in "ABCD" and right else "—",
+                "": "✅" if mine and mine == right else ("❌" if mine else "➖"),
+            }
+        )
+    st.dataframe(pd.DataFrame(rows), hide_index=True)
+
+
+def intro_panel(kid, ex):
+    e = ex
+    st.markdown(f"### {e['Title']}")
+    st.write(f"**Subject:** {e['Subject']}  \n**Time allowed:** {int(num(e['Duration_Min']))} minutes")
+    maxv = int(num(e["Max_Violations"]))
+    st.markdown(
+        "**Rules (please read):**\n"
+        "- You get **one attempt**. The timer starts when you press Start and cannot be paused.\n"
+        "- Do **not** switch tabs or apps, minimise the browser, or leave full screen. Each time is recorded"
+        + (f", and the exam is **submitted automatically after {maxv} warnings**." if maxv > 0 else ".")
+        + "\n- Copy, paste, right-click and shortcut keys are blocked and recorded.\n"
+        "- Do **not** refresh or close this page. Refreshing loses the answers on screen and is recorded.\n"
+        "- Your teacher can see the violation log"
+        + (" and the photo taken at the start." if str(e["Require_Selfie"]).strip().lower() == "yes" else ".")
+        + "\n- Use the **⛶ Fullscreen** button on the exam screen for best results."
+    )
+    selfie = None
+    need_selfie = str(e["Require_Selfie"]).strip().lower() == "yes"
+    if need_selfie:
+        selfie = st.camera_input("Take a clear photo of the student to begin")
+    ok = st.checkbox(
+        "I have read the rules and agree" + (". I (parent/guardian) allow this exam photo to be stored for teachers." if need_selfie else "."),
+        key=f"agree_{e['Exam_ID']}",
+    )
+    c1, c2 = st.columns(2)
+    if c2.button("Cancel"):
+        st.session_state.pop("exam_intro", None)
+        st.rerun()
+    if c1.button("▶️ Start exam", disabled=not ok or (need_selfie and selfie is None)):
+        started = start_attempt(kid, e, thumb_b64(selfie.getvalue()) if selfie else "")
+        if started is None:
+            st.error("An attempt for this exam already exists.")
+        else:
+            st.session_state.pop("exam_intro", None)
+            begin_run(kid, e, started[0], started[1])
+            st.rerun()
+
+
+def exams_view(kid):
+    if proctor is None:
+        st.info("Online exams need a newer version of the app server. Please contact the teacher.")
+        return
+    sid = kid["Student_ID"]
+    batch = kid["Batch"].strip().lower()
+    ex = exams_all[exams_all["Status"].str.strip().str.lower() == "published"]
+    tgt = ex["Batch"].str.strip().str.lower()
+    ex = ex[(tgt == "") | (tgt == "all batches") | (tgt == batch)]
+    if ex.empty:
+        st.info("No exams scheduled right now.")
+        return
+    mine = attempts_all[attempts_all["Student_ID"] == sid].set_index("Exam_ID", drop=False)
+
+    intro = st.session_state.get("exam_intro")
+    if intro:
+        hit = ex[ex["Exam_ID"] == intro]
+        if not hit.empty and exam_state(hit.iloc[0], None if intro not in mine.index else mine.loc[intro]) == "live":
+            intro_panel(kid, hit.iloc[0])
+            return
+        st.session_state.pop("exam_intro", None)
+
+    ex = ex.assign(_s=ex["Start_At"]).sort_values("_s", ascending=False)
+    for _, e in ex.iterrows():
+        att = mine.loc[e["Exam_ID"]] if e["Exam_ID"] in mine.index else None
+        state = exam_state(e, att)
+        if state == "expired":
+            expire_attempt(att)
+            att = att.copy()
+            att["Status"], att["Score"] = "Expired", 0
+            state = "done"
+        start, end = parse_dt(e["Start_At"]), parse_dt(e["End_At"])
+        window = (
+            f"{start.strftime('%d-%m-%Y %H:%M')} to {end.strftime('%d-%m-%Y %H:%M')}" if start and end else ""
+        )
+        with st.container(border=True):
+            tag = {
+                "upcoming": ("Upcoming", "b-blue"), "live": ("Live now", "b-green"), "running": ("In progress", "b-amber"),
+                "done": ("Completed", "b-grey"), "missed": ("Missed", "b-red"),
+            }[state]
+            st.markdown(
+                f"**{html.escape(e['Title'])}** &nbsp; <span class='badge {tag[1]}'>{tag[0]}</span><br>"
+                f"<span class='sub'>{html.escape(e['Subject'])} · {int(num(e['Duration_Min']))} min · {window}</span>",
+                unsafe_allow_html=True,
+            )
+            if state == "live":
+                if st.button("Start exam", key=f"ex_start_{e['Exam_ID']}"):
+                    st.session_state["exam_intro"] = e["Exam_ID"]
+                    st.rerun()
+            elif state == "running":
+                st.caption("An attempt is already in progress for this exam.")
+                if st.button("Resume exam", key=f"ex_resume_{e['Exam_ID']}"):
+                    begin_run(kid, e, att["Attempt_ID"], att["Started_At"], resumed=True)
+                    st.rerun()
+            elif state == "done":
+                with st.expander("View result"):
+                    result_view(att, e)
+
+
+def run_exam():
+    S = st.session_state["exam_run"]
+    ex = S["exam"]
+    kid = students[students["Student_ID"] == S["sid"]].iloc[0]
+    qs = exam_questions(ex["Exam_ID"])
+    max_v = int(num(ex["Max_Violations"]))
+    remaining = S["deadline"] - time.time()
+
+    res = proctor(
+        key=f"proctor_{S['aid']}_{len(S['viol'])}",  # new key when the count changes -> counter refreshes
+        data={"remaining_ms": int(max(remaining, 0) * 1000), "viol": len(S["viol"]), "max": max_v},
+        on_violations_change=lambda: None,
+        on_timeup_change=lambda: None,
+    )
+    new = getattr(res, "violations", None)
+    if new:
+        for v in new:
+            S["viol"].append(
+                {"type": str(v.get("type", "?"))[:30], "secs": v.get("secs"), "time": datetime.now(TZ).strftime("%H:%M:%S")}
+            )
+        persist_violations(S)
+        S["warn"] = f"⚠️ Warning: {new[-1].get('type', 'violation').replace('_', ' ')} was recorded."
+        st.rerun()  # draw again so the counter and the auto-submit check see the new count
+    if getattr(res, "timeup", None) or remaining <= 0:
+        finish_exam(S, "Time over")
+    if max_v > 0 and len(S["viol"]) > max_v:
+        finish_exam(S, "Too many violations")
+
+    header("Exam in progress")
+    warn = S.pop("warn", None)
+    if warn:
+        st.warning(warn)
+    st.markdown(f"### {ex['Title']} · {ex['Subject']}")
+    n = len(S["order"])
+    if n == 0:
+        st.error("This exam has no questions yet.")
+        return
+    S["idx"] = min(S["idx"], n - 1)
+    qid = S["order"][S["idx"]]
+    q = qs.loc[qid]
+    letters = S["opts"][qid]
+    labels = {f"{chr(65 + i)}. {q[l]}": l for i, l in enumerate(letters)}
+    st.progress((S["idx"] + 1) / n, text=f"Question {S['idx'] + 1} of {n}")
+    st.markdown(f"**{q['Question']}**")
+
+    key = f"ans_{S['aid']}_{qid}"
+
+    def _save(qid=qid, key=key, labels=labels):
+        S["answers"][qid] = labels.get(st.session_state.get(key))
+
+    cur = S["answers"].get(qid)
+    idx = letters.index(cur) if cur in letters else None
+    st.radio("Choose one answer", list(labels), index=idx, key=key, on_change=_save)
+
+    def _go(i):
+        S["idx"] = i
+        S["confirm"] = False
+
+    c1, c2 = st.columns(2)
+    c1.button("⬅ Previous", disabled=S["idx"] == 0, on_click=_go, args=(S["idx"] - 1,))
+    c2.button("Next ➡", disabled=S["idx"] >= n - 1, on_click=_go, args=(S["idx"] + 1,))
+
+    answered = sum(1 for v in S["answers"].values() if v)
+    names = [f"{i + 1} {'✅' if S['answers'].get(S['order'][i]) else '⬜'}" for i in range(n)]
+    pick = st.selectbox("Jump to question", names, index=S["idx"], key=f"jump_{S['aid']}_{S['idx']}")
+    if names.index(pick) != S["idx"]:
+        _go(names.index(pick))
+        st.rerun()
+    st.caption(f"Answered {answered} of {n} · {int(max(remaining, 0) // 60)} min left")
+
+    if not S["confirm"]:
+        if st.button("Submit exam"):
+            S["confirm"] = True
+            st.rerun()
+    else:
+        st.warning(f"Submit now? {n - answered} question(s) are unanswered. You cannot change answers later.")
+        y, c = st.columns(2)
+        if y.button("Yes, submit"):
+            finish_exam(S, "")
+        if c.button("Not yet"):
+            S["confirm"] = False
+            st.rerun()
+
+
 # ---------------------------------------------------------------- page
+if st.session_state.get("exam_run"):  # exam mode: nothing else is shown
+    run_exam()
+    st.stop()
+
+done = st.session_state.get("exam_done")
+if done:
+    header("Exam submitted")
+    st.success(f"Your exam '{done['exam']['Title']}' has been submitted." + (f" ({done['reason']})" if done["reason"] else ""))
+    fresh = load_sheet("Attempts")
+    row = fresh[fresh["Attempt_ID"] == done["aid"]]
+    if not row.empty:
+        result_view(row.iloc[0], done["exam"])
+    if st.button("⬅ Back to portal"):
+        st.session_state.pop("exam_done", None)
+        st.rerun()
+    footer()
+    st.stop()
+
 top, out = st.columns([3, 1])
 with top:
     header("Parent Portal")
 if out.button("Logout"):
-    cookies.remove("aim_parent_auth")
     st.session_state.clear()
-    time.sleep(0.5)
     st.rerun()
 
 names = {f"{r.Name} ({r.Batch})": r.Student_ID for r in kids.itertuples()}
@@ -691,36 +1154,17 @@ st.caption(
     + (f" · {kid['Branch']}" if kid["Branch"].strip() else "")
 )
 
-t_att, t_fee, t_prog, t_not = st.tabs(["📅 Attendance", "💰 Fees", "📈 Progress", "📢 Notices"])
+t_att, t_fee, t_prog, t_exam, t_not = st.tabs(["📅 Attendance", "💰 Fees", "📈 Progress", "📝 Exams", "📢 Notices"])
 with t_att:
     attendance_view(sid)
 with t_fee:
     fees_view(kid)
 with t_prog:
     progress_view(kid)
+with t_exam:
+    exams_view(kid)
 with t_not:
     notices_view(kid)
-
-with st.expander("🔑 Set / Change Password"):
-    st.caption("Apni pasand ka password set karein (kam se kam 4 characters).")
-    with st.form("change_pw_form", clear_on_submit=True):
-        cur_pw = st.text_input("Current PIN or Password", type="password", max_chars=32)
-        new_pw = st.text_input("New Password (min 4 characters)", type="password", max_chars=32)
-        cnf_pw = st.text_input("Confirm New Password", type="password", max_chars=32)
-        save_pw = st.form_submit_button("Update Password")
-    if save_pw:
-        cur_pw_s, new_pw_s, cnf_pw_s = cur_pw.strip(), new_pw.strip(), cnf_pw.strip()
-        if not verify_pin(cur_pw_s, kid["Parent_PIN"]):
-            st.error("Current PIN/password galat hai.")
-        elif len(new_pw_s) < 4:
-            st.error("New password kam se kam 4 characters ka hona chahiye.")
-        elif new_pw_s != cnf_pw_s:
-            st.error("New password aur Confirm password match nahi kar rahe.")
-        else:
-            if update_parent_password(kid["PP"], new_pw_s):
-                st.success("✅ Password successfully update ho gaya! Agli baar naye password se login karein.")
-            else:
-                st.error("Update nahi ho paya. Thodi der baad dubara try karein.")
 
 ask_teacher(kid)
 st.caption(f"Data refreshes every minute. · Version {APP_VERSION}")
