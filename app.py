@@ -15,13 +15,14 @@ import pandas as pd
 import streamlit as st
 from google.oauth2.service_account import Credentials
 from gspread.utils import rowcol_to_a1
+from streamlit_cookies_controller import CookieController
 
 # ----------------------------------------------------------------------------
 # Config
 # ----------------------------------------------------------------------------
 INSTITUTE = "AIM IIT MEDICAL"
-SCHEMA_VERSION = 8  # bump when sheet columns change so the sheet is re-checked
-APP_VERSION = "2026-12-15 · v9 (exams)"
+SCHEMA_VERSION = 8  # Config worksheet included
+APP_VERSION = "2026-12-15 · v14 (plain-sheet-pw)"
 SHEET_NAME = "Student_CRM_DB"
 SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
@@ -36,19 +37,11 @@ COLUMNS = {
     "Attendance": ["Date", "Student_ID", "Student_Name", "Status"],
     "Fees": ["Date", "Student_ID", "Student_Name", "Amount_Paid", "Note", "Receipt_No", "Collected_By"],
     "Notices": ["Notice_ID", "Date", "Title", "Message", "Batch", "Type", "Valid_Till"],
-    "Exams": [
-        "Exam_ID", "Title", "Subject", "Batch", "Start_At", "End_At", "Duration_Min", "Status",
-        "Marks_Per_Q", "Negative", "Show_Answers", "Max_Violations", "Require_Selfie", "Created_At",
-    ],
-    "Questions": ["Question_ID", "Exam_ID", "Question", "A", "B", "C", "D", "Correct", "Marks"],
-    "Attempts": [
-        "Attempt_ID", "Exam_ID", "Student_ID", "Student_Name", "Started_At", "Submitted_At", "Status",
-        "Score", "Total", "Violations", "Violation_Log", "Answers", "Selfie_Start",
-    ],
     "Enquiries": [
         "Enquiry_ID", "Date", "Name", "Phone", "Class_Interested", "Source",
         "Status", "Follow_Up_Date", "Notes",
     ],
+    "Config": ["Key", "Value", "Updated_At"],
 }
 BATCHES = [
     "11th State CET Morning",
@@ -109,6 +102,12 @@ def _page_icon():
 
 
 st.set_page_config(page_title=f"{INSTITUTE} - Student CRM", page_icon=_page_icon(), layout="centered")
+cookies = CookieController()
+
+st.markdown(
+    '<link rel="manifest" href="/app/static/manifest.json">',
+    unsafe_allow_html=True,
+)
 
 st.markdown(
     """
@@ -166,11 +165,20 @@ def _admin_password():
         return ""
 
 
+def _admin_token(pw):
+    return hmac.new(pw.encode(), b"aim-admin-session", hashlib.sha256).hexdigest()
+
+
 def admin_gate():
+    pw = _admin_password()
+    if pw and not st.session_state.get("admin_ok"):
+        saved = cookies.get("aim_admin_auth")
+        if saved and hmac.compare_digest(str(saved), _admin_token(pw)):
+            st.session_state["admin_ok"] = True
+
     if st.session_state.get("admin_ok"):
         return
     header("Admin login")
-    pw = _admin_password()
     if not pw:
         st.error(
             "Admin password is not set. Add this line in Streamlit Cloud → Settings → Secrets "
@@ -187,6 +195,8 @@ def admin_gate():
         if hmac.compare_digest(entered.encode(), pw.encode()):
             st.session_state["admin_ok"] = True
             st.session_state["login_tries"] = 0
+            cookies.set("aim_admin_auth", _admin_token(pw), max_age=30 * 86400)
+            time.sleep(0.5)
             st.rerun()
         st.session_state["login_tries"] = st.session_state.get("login_tries", 0) + 1
         time.sleep(1.5)  # slows down guessing
@@ -195,6 +205,7 @@ def admin_gate():
 
 
 admin_gate()
+
 
 # ----------------------------------------------------------------------------
 # Google Sheets connection
@@ -254,6 +265,88 @@ except Exception as e:
         f"Details: {e}"
     )
     st.stop()
+
+
+# ----------------------------------------------------------------------------
+# Dynamic Finance Password (stored in plain text in Google Sheet -> Config)
+# ----------------------------------------------------------------------------
+def _default_finance_password() -> str:
+    try:
+        return str(st.secrets.get("finance_password", "")).strip()
+    except Exception:
+        return ""
+
+
+def get_finance_password() -> str:
+    """Checks Google Sheet 'Config' tab first, falls back to Streamlit Secrets."""
+    cfg = load_sheet("Config")
+    match = cfg[cfg["Key"].str.strip() == "finance_password"]
+    if not match.empty and match.iloc[0]["Value"].strip():
+        return match.iloc[0]["Value"].strip()
+    return _default_finance_password()
+
+
+def save_finance_password_to_sheet(new_pw: str):
+    """Saves plain password directly into Google Sheet 'Config' worksheet."""
+    clean_pw = new_pw.strip()
+    ts = now().strftime("%Y-%m-%d %H:%M:%S")
+    ws = get_ws("Config")
+    vals = ws.col_values(1)
+    target_row = next((i + 1 for i, v in enumerate(vals) if i > 0 and v.strip() == "finance_password"), None)
+    if target_row:
+        ws.update(range_name=f"B{target_row}:C{target_row}", values=[[clean_pw, ts]])
+    else:
+        ws.append_row(["finance_password", clean_pw, ts], value_input_option="RAW")
+    st.cache_data.clear()
+
+
+def finance_gate(section_name):
+    pw = get_finance_password()
+    if not pw:
+        st.warning("Abhi tak Fees & Reports ka password set nahi hai. Neeche naya password set karein:")
+        with st.form("init_fin_pw"):
+            p1 = st.text_input("New Fees & Reports Password", type="password")
+            p2 = st.text_input("Confirm Password", type="password")
+            if st.form_submit_button("Set Password"):
+                if len(p1.strip()) < 4:
+                    st.error("Password kam se kam 4 characters ka hona chahiye.")
+                elif p1 != p2:
+                    st.error("Dono passwords match nahi kar rahe.")
+                else:
+                    save_finance_password_to_sheet(p1.strip())
+                    st.session_state["finance_ok"] = True
+                    flash("Fees & Reports password Google Sheet me save ho gaya!")
+                    st.rerun()
+        return False
+
+    if st.session_state.get("finance_ok"):
+        c1, c2 = st.columns([3, 1])
+        c1.subheader(section_name)
+        if c2.button("🔒 Lock", key=f"lock_fin_{section_name}"):
+            st.session_state["finance_ok"] = False
+            st.rerun()
+        return True
+
+    if st.session_state.get("fin_tries", 0) >= 5:
+        st.error("Too many wrong attempts. Close this tab and try again later.")
+        return False
+
+    st.subheader(f"🔒 {section_name} - Restricted Access")
+    st.caption("Is section ko dekhne ke liye Fees & Reports password dalein.")
+    with st.form(f"fin_login_{section_name}"):
+        entered = st.text_input("Fees & Reports Password", type="password")
+        go = st.form_submit_button("Unlock")
+    if go:
+        if hmac.compare_digest(entered.encode(), pw.encode()):
+            st.session_state["finance_ok"] = True
+            st.session_state["fin_tries"] = 0
+            st.rerun()
+        else:
+            st.session_state["fin_tries"] = st.session_state.get("fin_tries", 0) + 1
+            time.sleep(1.5)
+            st.error("Galat password.")
+    return False
+
 
 # ----------------------------------------------------------------------------
 # Helpers
@@ -485,7 +578,7 @@ def parent_app_url():
 # ----------------------------------------------------------------------------
 # Pages
 # ----------------------------------------------------------------------------
-def student_card(s, marks_df, fees_df, today_status):
+def student_card(s, marks_df, today_status):
     sid, name = s["Student_ID"], s["Name"]
     left = s["Status"].strip().lower() == "left"
     m = marks_for(marks_df, sid)
@@ -505,16 +598,6 @@ def student_card(s, marks_df, fees_df, today_status):
         b1, b2 = st.columns(2)
         b1.markdown(link_btn("💬 SMS", sms(s["Parent_Phone"], msg), "crm-sms"), unsafe_allow_html=True)
         b2.markdown(link_btn("🟢 WhatsApp", wa(s["Parent_Phone"], msg), "crm-wa"), unsafe_allow_html=True)
-
-        total, paid, rem = fee_summary(s, fees_df)
-        if total > 0:
-            st.markdown(f"💰 Fee: **{money(total)}** · Paid: **{money(paid)}** · Remaining: **{money(rem)}**")
-            fmsg = fee_message(name, total, paid, rem)
-            f1, f2 = st.columns(2)
-            f1.markdown(link_btn("💰 Fee SMS", sms(s["Parent_Phone"], fmsg), "crm-sms"), unsafe_allow_html=True)
-            f2.markdown(link_btn("💰 Fee WhatsApp", wa(s["Parent_Phone"], fmsg), "crm-wa"), unsafe_allow_html=True)
-        else:
-            st.caption("Fee not set (💰 Fees page me set karein)")
 
         with st.expander("📞 Call"):
             st.markdown(
@@ -587,7 +670,7 @@ def student_card(s, marks_df, fees_df, today_status):
 
 
 def page_students():
-    marks_df, fees_df, att = load_sheet("Marks"), load_sheet("Fees"), load_sheet("Attendance")
+    marks_df, att = load_sheet("Marks"), load_sheet("Attendance")
     today_status = dict(zip(att.loc[att["Date"] == today_iso(), "Student_ID"], att.loc[att["Date"] == today_iso(), "Status"]))
     bsel = st.selectbox("📚 Batch", ["All batches"] + batch_list(students), key="stu_batch")
     brsel = st.selectbox("🏢 Branch", ["All branches"] + BRANCHES, key="stu_branch")
@@ -604,7 +687,7 @@ def page_students():
         st.info("No students yet. Add one from the ➕ Add page.")
     limit = page_limit("stu_limit", (bsel, brsel, q, show_left))
     for _, s in shown.head(limit).iterrows():
-        student_card(s, marks_df, fees_df, today_status)
+        student_card(s, marks_df, today_status)
     show_more("stu_limit", len(shown), limit)
 
 
@@ -742,7 +825,8 @@ def page_marks():
 
 
 def page_fees():
-    st.subheader("Fees")
+    if not finance_gate("Fees"):
+        return
     if students.empty:
         st.info("Add a student first.")
         return
@@ -999,221 +1083,9 @@ def page_notices():
     show_more("ntc_limit", len(view), limit)
 
 
-def parse_questions(text):
-    """One question per line:  Question | A | B | C | D | Correct (A-D) | optional marks"""
-    ok, bad = [], []
-    for ln, line in enumerate(text.splitlines(), start=1):
-        if not line.strip():
-            continue
-        parts = [p.strip() for p in line.split("|")]
-        if len(parts) not in (6, 7):
-            bad.append(f"Line {ln}: need  Question | A | B | C | D | Correct")
-            continue
-        q, a, b, c, d, corr = parts[:6]
-        marks = parts[6] if len(parts) == 7 else ""
-        opts = {"A": a, "B": b, "C": c, "D": d}
-        corr = corr.upper()
-        if not q:
-            bad.append(f"Line {ln}: question is empty")
-        elif corr not in opts or not opts[corr]:
-            bad.append(f"Line {ln}: Correct must be A, B, C or D and that option must not be empty")
-        elif sum(1 for v in opts.values() if v) < 2:
-            bad.append(f"Line {ln}: at least 2 options are needed")
-        elif marks and num(marks) <= 0:
-            bad.append(f"Line {ln}: marks must be a number")
-        else:
-            ok.append([q, a, b, c, d, corr, marks])
-    return ok, bad
-
-
-def _exam_label(e):
-    return f"{e['Exam_ID']} · {e['Title']} · {e['Batch'] or 'All batches'} · {e['Status']}"
-
-
-def page_exams():
-    st.subheader("Online exams")
-    exams = load_sheet("Exams")
-
-    with st.expander("➕ Create a new exam", expanded=exams.empty):
-        with st.form("exam_form", clear_on_submit=True):
-            title = st.text_input("Exam title", placeholder="Physics Unit Test 1")
-            subject = st.text_input("Subject", placeholder="Physics")
-            batch = st.selectbox("For batch", ["All batches"] + BATCHES)
-            d1, t1 = st.columns(2)
-            start_d = d1.date_input("Opens on", value=now().date())
-            start_t = t1.time_input("Opens at", value=now().replace(second=0, microsecond=0).time())
-            d2, t2 = st.columns(2)
-            end_d = d2.date_input("Closes on", value=(now() + timedelta(hours=3)).date())
-            end_t = t2.time_input("Closes at", value=(now() + timedelta(hours=3)).replace(second=0, microsecond=0).time())
-            dur = st.number_input("Time allowed (minutes)", min_value=1, value=60, step=5)
-            c1, c2 = st.columns(2)
-            per_q = c1.number_input("Marks per question", min_value=0.5, value=4.0, step=0.5)
-            neg = c2.number_input("Negative marks per wrong answer", min_value=0.0, value=0.0, step=0.25)
-            show = st.selectbox("Show correct answers after submit?", ["Yes", "No"])
-            maxv = st.number_input("Warnings allowed before auto-submit (0 = never auto-submit)", min_value=0, value=3, step=1)
-            selfie = st.selectbox("Take a photo of the student at the start?", ["No", "Yes"])
-            ok = st.form_submit_button("Create exam (as draft)")
-        if ok:
-            start_dt = datetime.combine(start_d, start_t)
-            end_dt = datetime.combine(end_d, end_t)
-            if not title.strip() or not subject.strip():
-                st.error("Title and subject are required.")
-            elif end_dt <= start_dt:
-                st.error("Closing time must be after opening time.")
-            else:
-                get_ws("Exams").append_row(
-                    [next_id(exams, "Exam_ID", "EXM"), title.strip(), subject.strip(),
-                     "" if batch == "All batches" else batch,
-                     start_dt.strftime("%Y-%m-%d %H:%M"), end_dt.strftime("%Y-%m-%d %H:%M"), int(dur), "Draft",
-                     per_q, neg, show, int(maxv), selfie, today_iso()],
-                    value_input_option="RAW",
-                )
-                st.cache_data.clear()
-                flash("Exam created as Draft. Ab questions add karo, phir Publish karo.")
-                st.rerun()
-
-    if exams.empty:
-        st.info("No exams yet.")
-        return
-    exams = exams.iloc[::-1]
-    labels = {_exam_label(e): e["Exam_ID"] for _, e in exams.iterrows()}
-    pick = st.selectbox("Select exam", list(labels), key="exam_pick")
-    ex = exams[exams["Exam_ID"] == labels[pick]].iloc[0]
-    eid = ex["Exam_ID"]
-    questions = load_sheet("Questions")
-    qs = questions[questions["Exam_ID"] == eid]
-    mode = st.radio("Section", ["Questions", "Results", "Settings"], horizontal=True, key="exam_mode")
-
-    if mode == "Questions":
-        st.caption(f"{len(qs)} questions · {ex['Status']}")
-        with st.form("q_form", clear_on_submit=True):
-            txt = st.text_area(
-                "Add questions (one per line)", height=160,
-                placeholder="Unit of force? | Newton | Joule | Watt | Pascal | A\n2 + 2 = ? | 3 | 4 | 5 | 6 | B | 2",
-            )
-            st.caption("Format:  Question | A | B | C | D | Correct (A-D) | marks (optional)")
-            add = st.form_submit_button("Add questions")
-        if add:
-            good, bad = parse_questions(txt)
-            if bad:
-                st.error("\n".join(bad))
-            elif not good:
-                st.error("Nothing to add.")
-            else:
-                base = next_id(questions, "Question_ID", "Q")
-                n0 = int(base[1:])
-                get_ws("Questions").append_rows(
-                    [[f"Q{n0 + i:03d}", eid] + row for i, row in enumerate(good)], value_input_option="RAW"
-                )
-                st.cache_data.clear()
-                flash(f"{len(good)} question(s) added.")
-                st.rerun()
-        for i, (_, q) in enumerate(qs.head(60).iterrows(), start=1):
-            with st.container(border=True):
-                st.markdown(f"**{i}. {html.escape(q['Question'])}**", unsafe_allow_html=True)
-                for l in "ABCD":
-                    if q[l].strip():
-                        mark = " ✅" if q["Correct"].strip().upper() == l else ""
-                        st.caption(f"{l}. {q[l]}{mark}")
-                if st.button("🗑️ Delete question", key=f"qdel_{q['Question_ID']}"):
-                    rows = find_rows("Questions", 1, q["Question_ID"])
-                    if rows:
-                        get_ws("Questions").delete_rows(rows[0])
-                        st.cache_data.clear()
-                        st.rerun()
-
-    elif mode == "Settings":
-        published = ex["Status"].strip().lower() == "published"
-        st.write(f"**Status:** {ex['Status']}  \n**Opens:** {ex['Start_At']}  \n**Closes:** {ex['End_At']}  \n"
-                 f"**Time allowed:** {ex['Duration_Min']} min · **Warnings allowed:** {ex['Max_Violations']} · "
-                 f"**Photo at start:** {ex['Require_Selfie']} · **Show answers:** {ex['Show_Answers']}")
-        if not published:
-            if st.button("🚀 Publish exam (students can see it)"):
-                if len(qs) == 0:
-                    st.error("Add at least one question first.")
-                else:
-                    update_cells("Exams", find_rows("Exams", 1, eid)[0], {"Status": "Published"})
-                    st.cache_data.clear()
-                    flash("Exam published.")
-                    st.rerun()
-        else:
-            if st.button("⏸️ Unpublish (hide from students)"):
-                update_cells("Exams", find_rows("Exams", 1, eid)[0], {"Status": "Draft"})
-                st.cache_data.clear()
-                flash("Exam moved back to Draft.")
-                st.rerun()
-        with st.expander("Change time window / duration"):
-            sdt = datetime.strptime(ex["Start_At"], "%Y-%m-%d %H:%M") if ex["Start_At"] else now().replace(tzinfo=None)
-            edt = datetime.strptime(ex["End_At"], "%Y-%m-%d %H:%M") if ex["End_At"] else sdt + timedelta(hours=3)
-            n1, n2 = st.columns(2)
-            nsd = n1.date_input("Opens on", value=sdt.date(), key=f"nsd_{eid}")
-            nst = n2.time_input("Opens at", value=sdt.time(), key=f"nst_{eid}")
-            n3, n4 = st.columns(2)
-            ned = n3.date_input("Closes on", value=edt.date(), key=f"ned_{eid}")
-            net = n4.time_input("Closes at", value=edt.time(), key=f"net_{eid}")
-            ndur = st.number_input("Time allowed (minutes)", min_value=1, value=int(num(ex["Duration_Min"]) or 60), key=f"ndur_{eid}")
-            if st.button("Save schedule"):
-                a, b = datetime.combine(nsd, nst), datetime.combine(ned, net)
-                if b <= a:
-                    st.error("Closing time must be after opening time.")
-                else:
-                    update_cells("Exams", find_rows("Exams", 1, eid)[0],
-                                 {"Start_At": a.strftime("%Y-%m-%d %H:%M"), "End_At": b.strftime("%Y-%m-%d %H:%M"), "Duration_Min": int(ndur)})
-                    st.cache_data.clear()
-                    flash("Schedule updated.")
-                    st.rerun()
-
-    else:  # Results
-        att = load_sheet("Attempts")
-        att = att[att["Exam_ID"] == eid]
-        target = students[is_active(students)]
-        if ex["Batch"].strip():
-            target = target[target["Batch"].str.strip() == ex["Batch"].strip()]
-        done = att[att["Status"].isin(["Submitted", "Auto-submitted"])]
-        c1, c2, c3 = st.columns(3)
-        c1.metric("Attempted", f"{len(att)}/{len(target)}")
-        scores = [num(r["Score"]) / num(r["Total"]) * 100 for _, r in done.iterrows() if num(r["Total"]) > 0]
-        c2.metric("Average", f"{sum(scores) / len(scores):.0f}%" if scores else "—")
-        c3.metric("Highest", f"{max(scores):.0f}%" if scores else "—")
-        missing = target[~target["Student_ID"].isin(att["Student_ID"])]
-        if len(missing):
-            st.caption("Not attempted: " + ", ".join(missing["Name"].head(40)))
-        if att.empty:
-            st.info("No attempts yet.")
-        for _, a in att.sort_values("Started_At").iterrows():
-            tot = num(a["Total"])
-            pct = f"{num(a['Score']) / tot * 100:.0f}%" if tot else "—"
-            flag = "🚩" if int(num(a["Violations"])) > 0 else ""
-            with st.container(border=True):
-                st.markdown(
-                    f"**{html.escape(a['Student_Name'])}** {flag} &nbsp; <span class='badge b-grey'>{html.escape(a['Status'])}</span><br>"
-                    f"<span class='sub'>Score {a['Score'] or '—'}/{a['Total'] or '—'} ({pct}) · Violations {int(num(a['Violations']))} · "
-                    f"Started {html.escape(a['Started_At'])}</span>",
-                    unsafe_allow_html=True,
-                )
-                if a["Violation_Log"].strip():
-                    st.caption("Log: " + a["Violation_Log"])
-                if a["Selfie_Start"].strip():
-                    try:
-                        st.image(base64.b64decode(a["Selfie_Start"]), caption="Photo at start", width=120)
-                    except Exception:
-                        pass
-                if st.button("↩️ Allow re-attempt (deletes this attempt and its mark)", key=f"reat_{a['Attempt_ID']}"):
-                    rows = find_rows("Attempts", 1, a["Attempt_ID"])
-                    if rows:
-                        get_ws("Attempts").delete_rows(rows[0])
-                    mk = get_ws("Marks").get_all_values()
-                    for i in range(len(mk), 1, -1):  # delete from the bottom so row numbers stay valid
-                        r = mk[i - 1] + [""] * 7
-                        if r[1] == a["Student_ID"] and r[3] == ex["Title"] and r[4] == ex["Subject"]:
-                            get_ws("Marks").delete_rows(i)
-                    st.cache_data.clear()
-                    flash(f"{a['Student_Name']} can attempt this exam again.")
-                    st.rerun()
-
-
 def page_reports():
-    st.subheader("Reports")
+    if not finance_gate("Reports"):
+        return
     fees_df, att = load_sheet("Fees"), load_sheet("Attendance")
     if students.empty:
         st.info("No students yet.")
@@ -1365,6 +1237,28 @@ def page_add():
 
 def page_settings():
     st.subheader("Settings")
+
+    st.markdown("**🔑 Change Fees & Reports Password**")
+    cur_saved = get_finance_password()
+    with st.form("change_fin_pw_form", clear_on_submit=True):
+        cur_pw = st.text_input("Current password", type="password") if cur_saved else ""
+        new_pw = st.text_input("New password", type="password")
+        cnf_pw = st.text_input("Confirm new password", type="password")
+        save_pw = st.form_submit_button("Update Password")
+    if save_pw:
+        if cur_saved and not hmac.compare_digest(cur_pw.encode(), cur_saved.encode()):
+            st.error("Current password galat hai.")
+        elif len(new_pw.strip()) < 4:
+            st.error("Naya password kam se kam 4 characters ka rakhein.")
+        elif new_pw != cnf_pw:
+            st.error("Naya password aur confirm password match nahi kar rahe.")
+        else:
+            save_finance_password_to_sheet(new_pw.strip())
+            st.session_state["finance_ok"] = False
+            flash("Password update ho gaya! Ab naye password se Fees & Reports unlock karein.")
+            st.rerun()
+
+    st.markdown("---")
     st.markdown("**🔒 Secure old PINs**")
     plain = students[(students["Parent_PIN"].str.strip() != "") & (~students["Parent_PIN"].map(is_hashed))]
     phones = sorted(set(plain["Parent_Phone"]))
@@ -1379,6 +1273,7 @@ def page_settings():
         st.cache_data.clear()
         flash("Old PINs are now stored securely. Parents can keep using the same PIN.")
         st.rerun()
+
     st.markdown("**🔄 Refresh data**")
     st.caption("Data is cached for 60 seconds. Use this if you edited the Google Sheet by hand.")
     if st.button("Refresh now"):
@@ -1394,7 +1289,9 @@ top, out = st.columns([4, 1])
 with top:
     header("Student & Parent CRM")
 if out.button("Logout"):
+    cookies.remove("aim_admin_auth")
     st.session_state.clear()
+    time.sleep(0.5)
     st.rerun()
 
 if "flash" in st.session_state:
@@ -1405,7 +1302,7 @@ students = students.sort_values("Name", key=lambda c: c.str.lower(), kind="stabl
 
 PAGES = [
     "👥 Students", "✅ Attendance", "📝 Marks", "💰 Fees", "📞 Enquiries",
-    "📢 Notices", "🧪 Exams", "📊 Reports", "➕ Add", "⚙️ Settings",
+    "📢 Notices", "📊 Reports", "➕ Add", "⚙️ Settings",
 ]
 page = st.radio("Menu", PAGES, horizontal=True, key="page", label_visibility="collapsed")
 
@@ -1416,10 +1313,9 @@ page = st.radio("Menu", PAGES, horizontal=True, key="page", label_visibility="co
     PAGES[3]: page_fees,
     PAGES[4]: page_enquiries,
     PAGES[5]: page_notices,
-    PAGES[6]: page_exams,
-    PAGES[7]: page_reports,
-    PAGES[8]: page_add,
-    PAGES[9]: page_settings,
+    PAGES[6]: page_reports,
+    PAGES[7]: page_add,
+    PAGES[8]: page_settings,
 }[page]()
 
 st.caption(f"App version: {APP_VERSION}")
