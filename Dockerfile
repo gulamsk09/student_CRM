@@ -16,3 +16,4 @@ COPY . .
 RUN mkdir -p /app/.streamlit
 
 ENV APP_FILE=app.py
+CMD ["sh", "-c", "streamlit run $APP_FILE --server.port=${PORT:-8080} --server.address=0.0.0.0 --server.headless=true"]
