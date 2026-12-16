@@ -1,6 +1,5 @@
-streamlit>=1.36
+streamlit>=1.52
 gspread>=6.0
 google-auth>=2.29
 pandas>=2.0
 qrcode[pil]>=7.4
-streamlit-cookies-controller>=0.0.4
