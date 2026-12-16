@@ -1390,19 +1390,22 @@ def page_settings():
     st.markdown("**🔐 Change Finance Password**")
     st.caption("Fees aur Reports section kholne ka password yahan se badlein. Naya password seedha Google Sheet me update hoga.")
     with st.form("change_fin_pw", clear_on_submit=True):
+        cur_pw = st.text_input("Current finance password", type="password")
         new_pw = st.text_input("New finance password", type="password")
         confirm_pw = st.text_input("Confirm new finance password", type="password")
         save_pw = st.form_submit_button("Update finance password")
-    if save_pw:
-        if not new_pw.strip():
-            st.error("Password khali nahi ho sakta.")
-        elif new_pw.strip() != confirm_pw.strip():
-            st.error("Dono password match nahi kar rahe hain.")
-        else:
-            set_finance_password(new_pw.strip())
-            st.session_state["finance_ok"] = False
-            flash("Finance password updated in Google Sheet!")
-            st.rerun()
+        if save_pw:
+            if cur_pw.strip() != get_finance_password():
+                st.error("Current finance password galat hai.")
+            elif not new_pw.strip():
+                st.error("Password khali nahi ho sakta.")
+            elif new_pw.strip() != confirm_pw.strip():
+                st.error("Dono password match nahi kar rahe hain.")
+            else:
+                set_finance_password(new_pw.strip())
+                st.session_state["finance_ok"] = False
+                flash("Finance password updated in Google Sheet!")
+                st.rerun()
 
     st.markdown("**🔒 Secure old PINs**")
     plain = students[(students["Parent_PIN"].str.strip() != "") & (~students["Parent_PIN"].map(is_hashed))]
