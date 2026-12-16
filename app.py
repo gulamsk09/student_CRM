@@ -73,7 +73,7 @@ ENQ_STATUS = ["New", "Follow-up", "Demo done", "Joined", "Not interested"]
 ENQ_OPEN = ["New", "Follow-up", "Demo done"]
 NOTICE_TYPES = ["Notice", "Exam / Test", "Holiday", "PTM"]
 PIN_PREFIX = "pbkdf2$"
-TZ = ZoneInfo("Asia/Kolkata")  # Streamlit Cloud runs in UTC, so pin the timezone
+TZ = ZoneInfo("Asia/Kolkata")
 
 
 def now():
@@ -102,7 +102,6 @@ def _page_icon():
     if LOGO:
         try:
             from PIL import Image
-
             return Image.open(LOGO)
         except Exception:
             pass
@@ -115,7 +114,6 @@ st.markdown(
     """
 <style>
 .block-container {padding: 4.2rem 0.8rem 3rem 0.8rem; max-width: 720px;}
-/* keep columns side-by-side on phones (SMS / WhatsApp, metrics) */
 div[data-testid="stHorizontalBlock"] {flex-wrap: nowrap !important; gap: 0.5rem;}
 div[data-testid="stHorizontalBlock"] > div,
 div[data-testid="stColumn"] {min-width: 0 !important;}
@@ -139,7 +137,6 @@ div[role="radiogroup"] {gap:0.4rem; flex-wrap:wrap;}
 
 
 def header(subtitle):
-    """Logo (if logo.png is in the repo) + institute name + page subtitle."""
     img = "<span style='font-size:2.2rem;'>🎓</span>"
     if LOGO:
         mime = "image/png" if LOGO.lower().endswith(".png") else "image/jpeg"
@@ -158,7 +155,7 @@ def header(subtitle):
 
 
 # ----------------------------------------------------------------------------
-# Admin login (nothing below runs until the admin password is entered)
+# Admin login
 # ----------------------------------------------------------------------------
 def _admin_password():
     try:
@@ -174,8 +171,7 @@ def admin_gate():
     pw = _admin_password()
     if not pw:
         st.error(
-            "Admin password is not set. Add this line in Streamlit Cloud → Settings → Secrets "
-            '(at the very top) and reload:\n\nadmin_password = "your-strong-password"'
+            "Admin password is not set. Add this line in Secrets:\n\nadmin_password = \"your-strong-password\""
         )
         st.stop()
     if st.session_state.get("login_tries", 0) >= 5:
@@ -190,12 +186,13 @@ def admin_gate():
             st.session_state["login_tries"] = 0
             st.rerun()
         st.session_state["login_tries"] = st.session_state.get("login_tries", 0) + 1
-        time.sleep(1.5)  # slows down guessing
+        time.sleep(1.5)
         st.error("Wrong password.")
     st.stop()
 
 
 admin_gate()
+
 
 # ----------------------------------------------------------------------------
 # Google Sheets connection
@@ -207,7 +204,7 @@ def _credentials():
                 dict(st.secrets["gcp_service_account"]), scopes=SCOPES
             )
     except Exception:
-        pass  # no secrets file locally -> fall back to credentials.json
+        pass
     return Credentials.from_service_account_file("credentials.json", scopes=SCOPES)
 
 
@@ -230,7 +227,7 @@ def get_spreadsheet(schema_version):
             if not header_row:
                 ws.append_row(cols)
             elif len(header_row) < len(cols):
-                ws.update(range_name="A1", values=[cols])  # older sheet: add the new columns
+                ws.update(range_name="A1", values=[cols])
     return ss
 
 
@@ -252,15 +249,12 @@ def load_sheet(title: str) -> pd.DataFrame:
 try:
     get_spreadsheet(SCHEMA_VERSION)
 except Exception as e:
-    st.error(
-        "Could not connect to Google Sheets. Check credentials / sheet sharing.\n\n"
-        f"Details: {e}"
-    )
+    st.error(f"Could not connect to Google Sheets. Details: {e}")
     st.stop()
 
 
 # ----------------------------------------------------------------------------
-# Finance Password (stored in plain text in Google Sheet -> Config tab)
+# Finance Password (plain text in Google Sheet -> Config tab)
 # ----------------------------------------------------------------------------
 def get_finance_password() -> str:
     ws = get_ws("Config")
@@ -347,7 +341,6 @@ def num(x):
 
 
 def numcol(series):
-    """Numbers from a text column. Always float, even when the column is empty."""
     return pd.Series([num(x) for x in series], index=series.index, dtype="float64")
 
 
@@ -367,9 +360,8 @@ def badge(status):
     return '<span class="badge b-grey">Not marked</span>'
 
 
-# ---- PINs are stored as salted hashes, never as readable text ----------------
 def new_pin_code():
-    return str(secrets.randbelow(900000) + 100000)  # 6 digits, never starts with 0
+    return str(secrets.randbelow(900000) + 100000)
 
 
 def hash_pin(pin):
@@ -382,7 +374,6 @@ def is_hashed(v):
     return v.strip().startswith(PIN_PREFIX)
 
 
-# ---- students -------------------------------------------------------------------
 def is_active(df):
     return df["Status"].str.strip().str.lower() != "left"
 
@@ -416,7 +407,6 @@ def sess(s):
 
 
 def page_limit(key, sig, step=20):
-    """How many cards to draw (long lists make phones slow). Resets when filters change."""
     if st.session_state.get(key + "_sig") != sig:
         st.session_state[key + "_sig"] = sig
         st.session_state[key] = step
@@ -429,9 +419,7 @@ def show_more(key, total, limit, step=20):
         st.rerun()
 
 
-# ---- sheet writes: always find the row by ID, never by position ------------------
 def find_rows(title, col_idx, value):
-    """1-based sheet rows whose column `col_idx` equals `value`, searched live in the sheet."""
     vals = get_ws(title).col_values(col_idx)
     return [i + 1 for i, v in enumerate(vals) if i > 0 and v.strip() == str(value).strip()]
 
@@ -464,7 +452,6 @@ def update_student(sid, updates):
 
 
 def pin_hash_for_phone(df, phone):
-    """Siblings share one login: reuse the existing PIN of this parent phone if there is one."""
     ex = df.loc[(df["Parent_Phone"] == phone) & (df["Parent_PIN"].str.strip() != ""), "Parent_PIN"]
     if len(ex):
         return ex.iloc[0].strip(), None
@@ -472,11 +459,10 @@ def pin_hash_for_phone(df, phone):
     return hash_pin(pin), pin
 
 
-# ---- fees -----------------------------------------------------------------------
 def fee_summary(s, fees_df):
     total = num(s["Total_Fee"])
     rows = fees_df.loc[fees_df["Student_ID"] == s["Student_ID"], "Amount_Paid"]
-    paid = float(sum(num(x) for x in rows))  # plain Python sum: safe even when there are no rows
+    paid = float(sum(num(x) for x in rows))
     return total, paid, total - paid
 
 
@@ -496,7 +482,6 @@ def fee_message(name, total, paid, remaining, received=None, receipt=None):
     return head + tail
 
 
-# ---- marks / messages -------------------------------------------------------------
 def marks_for(marks_df, sid):
     m = marks_df[marks_df["Student_ID"] == sid].copy()
     m["Marks_Obtained"] = pd.to_numeric(m["Marks_Obtained"], errors="coerce")
@@ -586,7 +571,7 @@ def student_card(s, marks_df, today_status):
             if st.button("Generate / reset PIN", key=f"pin_{sid}"):
                 new_pin = new_pin_code()
                 ensure_students_schema()
-                for r in find_rows("Students", 5, s["Parent_Phone"]):  # same phone -> same PIN for siblings
+                for r in find_rows("Students", 5, s["Parent_Phone"]):
                     update_cells("Students", r, {"Parent_PIN": hash_pin(new_pin)})
                 st.session_state.setdefault("fresh_pins", {})[s["Parent_Phone"]] = new_pin
                 st.cache_data.clear()
@@ -647,7 +632,6 @@ def page_students():
 
 
 def save_attendance(rows):
-    """rows: [(student_id, name, status)] -> one read + at most two writes for the whole batch."""
     ws = get_ws("Attendance")
     today = today_iso()
     existing = {}
@@ -1039,7 +1023,6 @@ def page_notices():
 
 
 def parse_questions(text):
-    """One question per line:  Question | A | B | C | D | Correct (A-D) | optional marks"""
     ok, bad = [], []
     for ln, line in enumerate(text.splitlines(), start=1):
         if not line.strip():
@@ -1202,7 +1185,7 @@ def page_exams():
                     flash("Schedule updated.")
                     st.rerun()
 
-    else:  # Results
+    else:
         att = load_sheet("Attempts")
         att = att[att["Exam_ID"] == eid]
         target = students[is_active(students)]
@@ -1227,3 +1210,255 @@ def page_exams():
                 st.markdown(
                     f"**{html.escape(a['Student_Name'])}** {flag} &nbsp; <span class='badge b-grey'>{html.escape(a['Status'])}</span><br>"
                     f"<span class='sub'>Score {a['Score'] or '—'}/{a['Total'] or '—'} ({pct}) · Violations {int(num(a['Violations']))} · "
+                    f"Started {html.escape(a['Started_At'])}</span>",
+                    unsafe_allow_html=True,
+                )
+                if a["Violation_Log"].strip():
+                    st.caption("Log: " + a["Violation_Log"])
+                if a["Selfie_Start"].strip():
+                    try:
+                        st.image(base64.b64decode(a["Selfie_Start"]), caption="Photo at start", width=120)
+                    except Exception:
+                        pass
+                if st.button("↩️ Allow re-attempt (deletes this attempt and its mark)", key=f"reat_{a['Attempt_ID']}"):
+                    rows = find_rows("Attempts", 1, a["Attempt_ID"])
+                    if rows:
+                        get_ws("Attempts").delete_rows(rows[0])
+                    mk = get_ws("Marks").get_all_values()
+                    for i in range(len(mk), 1, -1):
+                        r = mk[i - 1] + [""] * 7
+                        if r[1] == a["Student_ID"] and r[3] == ex["Title"] and r[4] == ex["Subject"]:
+                            get_ws("Marks").delete_rows(i)
+                    st.cache_data.clear()
+                    flash(f"{a['Student_Name']} can attempt this exam again.")
+                    st.rerun()
+
+
+def page_reports():
+    finance_gate("Reports")
+    st.subheader("Reports")
+    fees_df, att = load_sheet("Fees"), load_sheet("Attendance")
+    if students.empty:
+        st.info("No students yet.")
+        return
+
+    st.markdown("### 💰 Fees")
+    paid_map = fees_df.assign(_a=numcol(fees_df["Amount_Paid"])).groupby("Student_ID")["_a"].sum()
+    f = students.copy()
+    f["Total"] = numcol(f["Total_Fee"])
+    f["Paid"] = f["Student_ID"].map(paid_map).fillna(0.0)
+    f["Pending"] = (f["Total"] - f["Paid"]).clip(lower=0)
+    act = f[is_active(f)]
+    left = f[~is_active(f)]
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Total fee", money(act["Total"].sum()))
+    c2.metric("Collected", money(act["Paid"].sum()))
+    c3.metric("Pending", money(act["Pending"].sum()))
+    if left["Pending"].sum() > 0:
+        st.caption(f"Pending from students who left: {money(left['Pending'].sum())}")
+
+    pay = fees_df.copy()
+    pay["_d"] = pd.to_datetime(pay["Date"], errors="coerce")
+    pay["_a"] = numcol(pay["Amount_Paid"])
+    today_ts = pd.Timestamp(now().date())
+    c1, c2 = st.columns(2)
+    c1.metric("Collected today", money(pay.loc[pay["_d"] == today_ts, "_a"].sum()))
+    c2.metric("Collected this month", money(pay.loc[(pay["_d"].dt.year == today_ts.year) & (pay["_d"].dt.month == today_ts.month), "_a"].sum()))
+
+    by_batch = (
+        act.assign(Batch=act["Batch"].str.strip())
+        .groupby("Batch")
+        .agg(Students=("Student_ID", "count"), Total=("Total", "sum"), Collected=("Paid", "sum"), Pending=("Pending", "sum"))
+        .reset_index()
+    )
+    st.markdown("**Batch-wise**")
+    st.dataframe(by_batch, hide_index=True)
+    if not by_batch.empty:
+        st.bar_chart(by_batch.set_index("Batch")["Pending"], height=220)
+
+    month_pay = pay[(pay["_d"].dt.year == today_ts.year) & (pay["_d"].dt.month == today_ts.month)]
+    if not month_pay.empty:
+        st.markdown("**Collected by staff (this month)**")
+        who = month_pay.assign(Staff=month_pay["Collected_By"].str.strip().replace("", "(not entered)")).groupby("Staff")["_a"].agg(["count", "sum"]).reset_index()
+        who.columns = ["Staff", "Payments", "Amount"]
+        st.dataframe(who, hide_index=True)
+
+    pend = act[act["Pending"] > 0].sort_values("Pending", ascending=False)[["Name", "Batch", "Parent_Phone", "Total", "Paid", "Pending"]]
+    st.markdown(f"**Pending fee list ({len(pend)})**")
+    st.dataframe(pend.head(50), hide_index=True)
+    if not pend.empty:
+        st.download_button("⬇️ Download pending list (CSV)", pend.to_csv(index=False).encode("utf-8"),
+                           file_name=f"pending_fees_{today_iso()}.csv", mime="text/csv")
+
+    st.markdown("### 📅 Attendance")
+    period = st.selectbox("Period", ["Last 7 days", "Last 30 days", "All time"], index=1, key="rep_period")
+    a = att.copy()
+    a["_d"] = pd.to_datetime(a["Date"], errors="coerce")
+    a = a.dropna(subset=["_d"])
+    if period != "All time":
+        days = 7 if period == "Last 7 days" else 30
+        a = a[a["_d"] >= today_ts - pd.Timedelta(days=days)]
+    small = act[["Student_ID", "Name", "Batch"]].assign(Batch=lambda d: d["Batch"].str.strip())
+    a = a.drop(columns=["Student_Name"]).merge(small, on="Student_ID", how="inner")
+    if a.empty:
+        st.info("No attendance in this period.")
+    else:
+        a["_p"] = (a["Status"] == "Present").astype(int)
+        per_batch = a.groupby("Batch").agg(Records=("_p", "count"), Present=("_p", "sum")).reset_index()
+        per_batch["Attendance %"] = (per_batch["Present"] / per_batch["Records"] * 100).round(1)
+        st.markdown("**Average attendance by batch**")
+        st.dataframe(per_batch, hide_index=True)
+        st.bar_chart(per_batch.set_index("Batch")["Attendance %"], height=220)
+        per_stu = a.groupby(["Name", "Batch"]).agg(Records=("_p", "count"), Present=("_p", "sum")).reset_index()
+        per_stu["Attendance %"] = (per_stu["Present"] / per_stu["Records"] * 100).round(1)
+        low = per_stu[(per_stu["Records"] >= 3) & (per_stu["Attendance %"] < 75)].sort_values("Attendance %")
+        st.markdown(f"**Low attendance (below 75%): {len(low)}**")
+        st.dataframe(low, hide_index=True)
+
+    td = att[att["Date"] == today_iso()].merge(small, on="Student_ID", how="inner")
+    if not td.empty:
+        snap = td.groupby("Batch")["Status"].value_counts().unstack(fill_value=0).reset_index()
+        st.markdown("**Today so far**")
+        st.dataframe(snap, hide_index=True)
+
+
+def page_add():
+    st.subheader("New student")
+    with st.form("student_form", clear_on_submit=True):
+        name = st.text_input("Name")
+        batch = st.selectbox("Batch", BATCHES)
+        branch = st.selectbox("Branch", BRANCHES)
+        session_pick = st.selectbox("Session", SESSIONS)
+        session_custom = st.text_input("Other session (optional)", placeholder="e.g. 2028-2030")
+        sp = st.text_input("Student phone (10 digits)", max_chars=10)
+        pp = st.text_input("Parent phone (10 digits)", max_chars=10)
+        tf = st.number_input("Total fee (₹)", min_value=0.0, value=0.0, step=500.0, format="%.0f")
+        paid_now = st.number_input("Fee paid at admission (₹, optional)", min_value=0.0, value=0.0, step=100.0, format="%.0f")
+        adm_receipt = st.text_input("Receipt number (if fee paid)", placeholder="e.g. 1042")
+        adm_by = st.text_input(
+            "Collected by (staff name)", value=st.session_state.get("collector", ""), placeholder="Staff name"
+        )
+        ok = st.form_submit_button("Add student")
+    if not ok:
+        return
+    fresh = load_sheet("Students")
+    fees_df = load_sheet("Fees")
+    dup = fresh[
+        (fresh["Name"].str.strip().str.lower() == name.strip().lower()) & (fresh["Parent_Phone"].str.strip() == pp.strip())
+    ]
+    if not name.strip():
+        st.error("Name is required.")
+    elif not dup.empty:
+        st.error(f"{name.strip()} with this parent phone already exists ({dup.iloc[0]['Student_ID']}).")
+    elif paid_now > tf:
+        st.error("Paid amount cannot be more than the total fee.")
+    elif paid_now > 0 and adm_receipt.strip() and (
+        fees_df["Receipt_No"].str.strip().str.lower() == adm_receipt.strip().lower()
+    ).any():
+        st.error(f"Receipt number {adm_receipt.strip()} is already used. Please check.")
+    elif not valid_phone(sp.strip()) or not valid_phone(pp.strip()):
+        st.error("Both phone numbers must be exactly 10 digits.")
+    else:
+        new_id = next_id(fresh, "Student_ID", "STU")
+        pin_stored, pin_plain = pin_hash_for_phone(fresh, pp.strip())
+        session = session_custom.strip() or session_pick
+        ensure_students_schema()
+        get_ws("Students").append_row(
+            [new_id, name.strip(), batch.strip(), sp.strip(), pp.strip(),
+             now().strftime("%Y-%m-%d %H:%M:%S"), tf, pin_stored, session, "Active", branch],
+            value_input_option="RAW",
+        )
+        if paid_now > 0:
+            get_ws("Fees").append_row(
+                [today_iso(), new_id, name.strip(), paid_now, "At admission", adm_receipt.strip(), adm_by.strip()],
+                value_input_option="RAW",
+            )
+        st.session_state["collector"] = adm_by.strip()
+        if pin_plain:
+            st.session_state.setdefault("fresh_pins", {})[pp.strip()] = pin_plain
+        st.cache_data.clear()
+        flash(
+            f"Added {name.strip()} as {new_id}. "
+            + (f"Parent PIN: {pin_plain} (shown only now)" if pin_plain else "Parent already has a login (same PIN as sibling).")
+        )
+        st.rerun()
+
+
+def page_settings():
+    st.subheader("Settings")
+
+    st.markdown("**🔐 Change Finance Password**")
+    st.caption("Fees aur Reports section kholne ka password yahan se badlein. Naya password seedha Google Sheet me update hoga.")
+    with st.form("change_fin_pw", clear_on_submit=True):
+        new_pw = st.text_input("New finance password", type="password")
+        confirm_pw = st.text_input("Confirm new finance password", type="password")
+        save_pw = st.form_submit_button("Update finance password")
+    if save_pw:
+        if not new_pw.strip():
+            st.error("Password khali nahi ho sakta.")
+        elif new_pw.strip() != confirm_pw.strip():
+            st.error("Dono password match nahi kar rahe hain.")
+        else:
+            set_finance_password(new_pw.strip())
+            st.session_state["finance_ok"] = False
+            flash("Finance password updated in Google Sheet!")
+            st.rerun()
+
+    st.markdown("**🔒 Secure old PINs**")
+    plain = students[(students["Parent_PIN"].str.strip() != "") & (~students["Parent_PIN"].map(is_hashed))]
+    phones = sorted(set(plain["Parent_Phone"]))
+    st.write(f"{len(phones)} parent PIN(s) are still stored as readable text.")
+    if phones and st.button("Secure old PINs now"):
+        ensure_students_schema()
+        for ph in phones:
+            pin = plain.loc[plain["Parent_Phone"] == ph, "Parent_PIN"].iloc[0].strip()
+            h = hash_pin(pin)
+            for r in find_rows("Students", 5, ph):
+                update_cells("Students", r, {"Parent_PIN": h})
+        st.cache_data.clear()
+        flash("Old PINs are now stored securely. Parents can keep using the same PIN.")
+        st.rerun()
+    st.markdown("**🔄 Refresh data**")
+    st.caption("Data is cached for 60 seconds. Use this if you edited the Google Sheet by hand.")
+    if st.button("Refresh now"):
+        st.cache_data.clear()
+        st.rerun()
+    st.caption(f"App version: {APP_VERSION}")
+
+
+# ----------------------------------------------------------------------------
+# Main
+# ----------------------------------------------------------------------------
+top, out = st.columns([4, 1])
+with top:
+    header("Student & Parent CRM")
+if out.button("Logout"):
+    st.session_state.clear()
+    st.rerun()
+
+if "flash" in st.session_state:
+    st.success(st.session_state.pop("flash"))
+
+students = load_sheet("Students")
+students = students.sort_values("Name", key=lambda c: c.str.lower(), kind="stable")
+
+PAGES = [
+    "👥 Students", "✅ Attendance", "📝 Marks", "💰 Fees", "📞 Enquiries",
+    "📢 Notices", "🧪 Exams", "📊 Reports", "➕ Add", "⚙️ Settings",
+]
+page = st.radio("Menu", PAGES, horizontal=True, key="page", label_visibility="collapsed")
+
+{
+    PAGES[0]: page_students,
+    PAGES[1]: page_attendance,
+    PAGES[2]: page_marks,
+    PAGES[3]: page_fees,
+    PAGES[4]: page_enquiries,
+    PAGES[5]: page_notices,
+    PAGES[6]: page_exams,
+    PAGES[7]: page_reports,
+    PAGES[8]: page_add,
+    PAGES[9]: page_settings,
+}[page]()
+
+st.caption(f"App version: {APP_VERSION}")
