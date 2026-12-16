@@ -1226,4 +1226,4 @@ def page_exams():
             with st.container(border=True):
                 st.markdown(
                     f"**{html.escape(a['Student_Name'])}** {flag} &nbsp; <span class='badge b-grey'>{html.escape(a['Status'])}</span><br>"
-                    f"<span class='sub'>Score {a['Score'] or '
+                    f"<span class='sub'>Score {a['Score'] or '—'}/{a['Total'] or '—'} ({pct}) · Violations {int(num(a['Violations']))} · "
