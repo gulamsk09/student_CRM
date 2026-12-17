@@ -60,8 +60,15 @@ server {\n\
     }\n\
 }\n\
 EOF\n\
-nginx\n\
-exec streamlit run "$APP_FILE" --server.port=8501 --server.address=127.0.0.1 --server.headless=true\n' > /app/start.sh && chmod +x /app/start.sh
+streamlit run "$APP_FILE" --server.port=8501 --server.address=127.0.0.1 --server.headless=true &\n\
+ST_PID=$!\n\
+for i in $(seq 1 60); do\n\
+  python3 -c "import socket; s=socket.create_connection(('127.0.0.1',8501),1); s.close()" 2>/dev/null && break\n\
+  sleep 1\n\
+done\n\
+nginx -g "daemon off;"\n\
+wait $ST_PID\n' > /app/start.sh && chmod +x /app/start.sh
 
 ENV APP_FILE=app.py
 CMD ["/app/start.sh"]
+
