@@ -16,7 +16,6 @@ import streamlit as st
 from google.oauth2.service_account import Credentials
 from gspread.utils import rowcol_to_a1
 import extra_streamlit_components as stx
-# Apne app ke variable naam ke hisaab se badal lo
 
 # ----------------------------------------------------------------------------
 # Config
@@ -157,8 +156,11 @@ def header(subtitle):
 
 
 # ----------------------------------------------------------------------------
-# Admin login
+# Admin login (8-hour cookie session)
 # ----------------------------------------------------------------------------
+cookie_manager = stx.CookieManager(key="aim_crm_cookies")
+
+
 def _admin_password():
     try:
         return str(st.secrets.get("admin_password", ""))
@@ -166,11 +168,22 @@ def _admin_password():
         return ""
 
 
+def _admin_cookie_token(pw: str) -> str:
+    return hmac.new(pw.encode(), b"aim_crm_admin_session", hashlib.sha256).hexdigest()
+
+
 def admin_gate():
     if st.session_state.get("admin_ok"):
         return
-    header("Admin login")
+
     pw = _admin_password()
+    if pw:
+        saved_token = cookie_manager.get("aim_admin_session")
+        if saved_token and hmac.compare_digest(str(saved_token), _admin_cookie_token(pw)):
+            st.session_state["admin_ok"] = True
+            return
+
+    header("Admin login")
     if not pw:
         st.error(
             "Admin password is not set. Add this line in Secrets:\n\nadmin_password = \"your-strong-password\""
@@ -186,6 +199,11 @@ def admin_gate():
         if hmac.compare_digest(entered.encode(), pw.encode()):
             st.session_state["admin_ok"] = True
             st.session_state["login_tries"] = 0
+            cookie_manager.set(
+                "aim_admin_session",
+                _admin_cookie_token(pw),
+                expires_at=datetime.now() + timedelta(hours=8),
+            )
             st.rerun()
         st.session_state["login_tries"] = st.session_state.get("login_tries", 0) + 1
         time.sleep(1.5)
@@ -1438,6 +1456,7 @@ top, out = st.columns([4, 1])
 with top:
     header("Student & Parent CRM")
 if out.button("Logout"):
+    cookie_manager.delete("aim_admin_session")
     st.session_state.clear()
     st.rerun()
 
