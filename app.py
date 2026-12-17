@@ -15,6 +15,16 @@ import pandas as pd
 import streamlit as st
 from google.oauth2.service_account import Credentials
 from gspread.utils import rowcol_to_a1
+import extra_streamlit_components as stx
+from datetime import datetime, timedelta
+
+cookie_manager = stx.CookieManager(key="aim_cookies")
+
+# Check saved cookie (8 hours tak valid)
+saved_user = cookie_manager.get("aim_user")
+if "logged_in" not in st.session_state and saved_user:
+    st.session_state["logged_in"] = True
+    st.session_state["user"] = saved_user  # Apne app ke variable naam ke hisaab se badal lo
 
 # ----------------------------------------------------------------------------
 # Config
