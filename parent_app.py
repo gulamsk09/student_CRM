@@ -14,6 +14,7 @@ from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 import altair as alt
+import extra_streamlit_components as stx
 import gspread
 import pandas as pd
 import streamlit as st
@@ -118,7 +119,7 @@ def footer():
 <b>{INSTITUTE}</b><br>
 📍 <b>Branch 1:</b> 2nd Floor, Shakambari Stationery, Nandanvan Cement Road, Nagpur<br>
 📞 <a href="tel:+918446209780">8446209780</a><br>
-📍 <b>Branch 2:</b> Vaishali Nagar Main Road, Nagpur<br>
+📍 <b>Branch 2:</b> Pl. No. 95, Vaishali Nagar Main Road, Opp. OLIVE Hospital, Nagpur<br>
 📞 <a href="tel:+917721002907">7721002907</a>
 </div>
 """,
@@ -233,7 +234,30 @@ except Exception as e:
 students = students.assign(PP=norm_phone(students["Parent_Phone"]))
 
 
-# ---------------------------------------------------------------- login (global lock, survives refresh)
+# ---------------------------------------------------------------- login (global lock + 8-hour cookie)
+cookie_manager = stx.CookieManager(key="aim_parent_cookies")
+
+
+def _session_key():
+    return _secret("admin_password", "aim-parent-portal-salt")
+
+
+def _make_parent_token(kid_ids):
+    payload = ",".join(sorted(kid_ids))
+    sig = hmac.new(_session_key().encode(), payload.encode(), hashlib.sha256).hexdigest()
+    return f"{payload}|{sig}"
+
+
+def _read_parent_token(token):
+    if not token or "|" not in str(token):
+        return None
+    payload, sig = str(token).rsplit("|", 1)
+    want = hmac.new(_session_key().encode(), payload.encode(), hashlib.sha256).hexdigest()
+    if hmac.compare_digest(sig, want):
+        return [x for x in payload.split(",") if x]
+    return None
+
+
 @st.cache_resource
 def _guard():
     return {"lock": threading.Lock(), "fails": {}}
@@ -319,9 +343,19 @@ def login_screen():
         else:
             clear_fails(digits)
             st.session_state["kids"] = good  # only THIS parent's children
+            cookie_manager.set(
+                "aim_parent_session",
+                _make_parent_token(good),
+                expires_at=datetime.now() + timedelta(hours=8),
+            )
             st.rerun()
     ask_teacher()
 
+
+if "kids" not in st.session_state:
+    saved_kids = _read_parent_token(cookie_manager.get("aim_parent_session"))
+    if saved_kids:
+        st.session_state["kids"] = saved_kids
 
 if "kids" not in st.session_state:
     login_screen()
@@ -333,6 +367,7 @@ kids = students[
     students["Student_ID"].isin(st.session_state["kids"]) & (students["Status"].str.strip().str.lower() != "left")
 ]
 if kids.empty:
+    cookie_manager.delete("aim_parent_session")
     st.session_state.clear()
     st.rerun()
 
@@ -427,7 +462,7 @@ button{{display:block;margin:14px auto 0;padding:10px 18px;border:0;border-radiu
 <tr><td>Balance after this receipt</td><td>{e(money(row['Bal']))}</td></tr>
 </table>
 <div class="f">Branch 1: 2nd Floor, Shakambari Stationery, Nandanvan Cement Road, Nagpur (8446209780)<br>
-Branch 2: Vaishali Nagar Main Road, Nagpur (7721002907)<br>This is a computer generated receipt.</div>
+Branch 2: Pl. No. 95, Vaishali Nagar Main Road, Opp. OLIVE Hospital, Nagpur 7721002907<br>This is a computer generated receipt.</div>
 <button onclick="window.print()">Print / Save as PDF</button></div></body></html>"""
 
 
@@ -1136,6 +1171,7 @@ top, out = st.columns([3, 1])
 with top:
     header("Parent Portal")
 if out.button("Logout"):
+    cookie_manager.delete("aim_parent_session")
     st.session_state.clear()
     st.rerun()
 
