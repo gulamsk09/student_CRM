@@ -1456,9 +1456,13 @@ top, out = st.columns([4, 1])
 with top:
     header("Student & Parent CRM")
 if out.button("Logout"):
-    cookie_manager.delete("aim_admin_session")
+    try:
+        cookie_manager.delete("aim_admin_session")
+    except Exception:
+        pass
     st.session_state.clear()
     st.rerun()
+
 
 if "flash" in st.session_state:
     st.success(st.session_state.pop("flash"))
