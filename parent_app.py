@@ -1171,9 +1171,13 @@ top, out = st.columns([3, 1])
 with top:
     header("Parent Portal")
 if out.button("Logout"):
-    cookie_manager.delete("aim_parent_session")
+    try:
+        cookie_manager.delete("aim_parent_session")
+    except Exception:
+        pass
     st.session_state.clear()
     st.rerun()
+
 
 names = {f"{r.Name} ({r.Batch})": r.Student_ID for r in kids.itertuples()}
 if len(names) > 1:
