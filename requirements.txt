@@ -4,3 +4,7 @@ google-auth>=2.29
 pandas>=2.0
 qrcode[pil]>=7.4
 extra-streamlit-components
+google-genai
+google-api-python-client
+pillow
+
