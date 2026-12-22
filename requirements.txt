@@ -1,10 +1,9 @@
-streamlit>=1.52
-gspread>=6.0
-google-auth>=2.29
-pandas>=2.0
-qrcode[pil]>=7.4
-extra-streamlit-components
+streamlit
+gspread
+pandas
 google-genai
+google-auth
 google-api-python-client
-pillow
-
+google-cloud-storage
+Pillow
+extra-streamlit-components
