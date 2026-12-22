@@ -29,7 +29,7 @@ import extra_streamlit_components as stx
 # ----------------------------------------------------------------------------
 INSTITUTE = "AIM IIT MEDICAL"
 SCHEMA_VERSION = 10  # bumped for AnswerSheets tab
-APP_VERSION = "2026-12-22 · v12 (ai-check-pdf)"
+APP_VERSION = "2026-12-22 · v13 (gemini-3.5-flash-lite)"
 SHEET_NAME = "Student_CRM_DB"
 SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
@@ -635,7 +635,7 @@ def ai_evaluate_pages(photo_bytes_list, model_answer_key_text, max_marks, key_fi
     """
     contents.append(prompt)
     resp = client.models.generate_content(
-        model="gemini-2.5-flash",
+        model="gemini-3.5-flash-lite",
         contents=contents,
         config=types.GenerateContentConfig(response_mime_type="application/json", temperature=0.1),
     )
