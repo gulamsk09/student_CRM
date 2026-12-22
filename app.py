@@ -2,6 +2,8 @@ import base64
 import hashlib
 import hmac
 import html
+import io
+import json
 import os
 import re
 import secrets
@@ -13,16 +15,21 @@ from zoneinfo import ZoneInfo
 import gspread
 import pandas as pd
 import streamlit as st
+from google import genai
+from google.genai import types
 from google.oauth2.service_account import Credentials
+from googleapiclient.discovery import build
+from googleapiclient.http import MediaIoBaseUpload
 from gspread.utils import rowcol_to_a1
+from PIL import Image
 import extra_streamlit_components as stx
 
 # ----------------------------------------------------------------------------
 # Config
 # ----------------------------------------------------------------------------
 INSTITUTE = "AIM IIT MEDICAL"
-SCHEMA_VERSION = 9  # bumped for Config tab (finance password)
-APP_VERSION = "2026-12-16 · v10 (finance-lock)"
+SCHEMA_VERSION = 10  # bumped for AnswerSheets tab
+APP_VERSION = "2026-12-22 · v11 (ai-check)"
 SHEET_NAME = "Student_CRM_DB"
 SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
@@ -51,6 +58,10 @@ COLUMNS = {
         "Status", "Follow_Up_Date", "Notes",
     ],
     "Config": ["Key", "Value"],
+    "AnswerSheets": [
+        "Sheet_ID", "Date", "Student_ID", "Student_Name", "Test_Name", "Subject",
+        "Marks_Obtained", "Total_Marks", "Feedback", "Question_JSON", "Photo_URLs",
+    ],
 }
 BATCHES = [
     "11th State CET Morning",
@@ -102,7 +113,6 @@ LOGO = next(
 def _page_icon():
     if LOGO:
         try:
-            from PIL import Image
             return Image.open(LOGO)
         except Exception:
             pass
@@ -536,6 +546,94 @@ def parent_app_url():
 
 
 # ----------------------------------------------------------------------------
+# AI Check & Google Drive Upload Helpers
+# ----------------------------------------------------------------------------
+def _compress_for_ai_and_drive(uploaded_file, max_size=(1280, 1280), quality=80):
+    img = Image.open(uploaded_file).convert("RGB")
+    img.thumbnail(max_size)
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=quality)
+    return buf.getvalue()
+
+
+def _get_drive_folder_id():
+    val = os.environ.get("DRIVE_FOLDER_ID", "").strip()
+    if val:
+        return val
+    try:
+        return str(st.secrets.get("drive_folder_id", "")).strip()
+    except Exception:
+        return ""
+
+
+def _get_gemini_api_key():
+    val = os.environ.get("GEMINI_API_KEY", "").strip()
+    if val:
+        return val
+    try:
+        return str(st.secrets.get("GEMINI_API_KEY", "")).strip()
+    except Exception:
+        return ""
+
+
+def upload_sheet_photos_to_drive(student_id, test_name, photo_bytes_list):
+    folder_id = _get_drive_folder_id()
+    if not folder_id:
+        raise ValueError("DRIVE_FOLDER_ID set nahi hai.")
+    drive = build("drive", "v3", credentials=_credentials(), cache_discovery=False)
+    urls = []
+    safe_test = re.sub(r"[^a-zA-Z0-9_-]", "_", test_name)[:30]
+    for i, b in enumerate(photo_bytes_list, start=1):
+        meta = {
+            "name": f"{student_id}_{safe_test}_p{i}.jpg",
+            "parents": [folder_id],
+        }
+        media = MediaIoBaseUpload(io.BytesIO(b), mimetype="image/jpeg", resumable=False)
+        f = drive.files().create(body=meta, media_body=media, fields="id").execute()
+        fid = f["id"]
+        drive.permissions().create(
+            fileId=fid,
+            body={"type": "anyone", "role": "reader"},
+        ).execute()
+        urls.append(f"https://drive.google.com/uc?export=view&id={fid}")
+    return urls
+
+
+def ai_evaluate_pages(photo_bytes_list, model_answer_key, max_marks):
+    api_key = _get_gemini_api_key()
+    if not api_key:
+        raise ValueError("GEMINI_API_KEY set nahi hai.")
+    client = genai.Client(api_key=api_key)
+    contents = [types.Part.from_bytes(data=b, mime_type="image/jpeg") for b in photo_bytes_list]
+    prompt = f"""
+    You are an exam evaluator for CBSE/State Board/JEE/NEET coaching.
+    Evaluate the handwritten student answer sheet pages against this Model Answer Key.
+
+    MODEL ANSWER KEY:
+    {model_answer_key}
+
+    Maximum Marks: {max_marks}
+
+    Return strictly valid JSON:
+    {{
+        "total_marks": number,
+        "question_wise": [
+            {{"q_no": "Q1", "marks_given": number, "max_q_marks": number, "remark": "short reason"}}
+        ],
+        "overall_feedback": "1-2 lines summary for parents",
+        "needs_manual_review": boolean
+    }}
+    """
+    contents.append(prompt)
+    resp = client.models.generate_content(
+        model="gemini-2.5-flash",
+        contents=contents,
+        config=types.GenerateContentConfig(response_mime_type="application/json", temperature=0.1),
+    )
+    return json.loads(resp.text)
+
+
+# ----------------------------------------------------------------------------
 # Pages
 # ----------------------------------------------------------------------------
 def student_card(s, marks_df, today_status):
@@ -781,6 +879,117 @@ def page_marks():
                 msg += f" Already entered, skipped: {', '.join(skipped)}."
             flash(msg)
             st.rerun()
+
+
+def page_ai_check():
+    st.subheader("🤖 Batch AI Answer Sheet Checker")
+    active = students[is_active(students)]
+    if active.empty:
+        st.info("Add a student first.")
+        return
+
+    with st.container(border=True):
+        st.markdown("**Step 1: Batch aur Test Details (ek hi baar set karein)**")
+        placeholder = "— Select batch —"
+        pick = st.selectbox("📚 Select Batch", [placeholder] + batch_list(active), key="aib_batch")
+        c1, c2, c3 = st.columns([2, 2, 1])
+        t_name = c1.text_input("Test Name", placeholder="Weekly Test 1", key="aib_test")
+        t_subj = c2.text_input("Subject", placeholder="Physics", key="aib_subj")
+        t_max = c3.number_input("Max Marks", min_value=1.0, value=25.0, step=1.0, key="aib_max")
+        t_key = st.text_area(
+            "Model Answer Key (poori batch ke liye same)",
+            height=120,
+            placeholder="Q1: Ohm's law... (2M)\nQ2: ...",
+            key="aib_key",
+        )
+
+    if pick == placeholder:
+        st.info("Upar se batch select karein, phir neeche har bacche ki photos upload karein.")
+        return
+
+    if not t_name.strip() or not t_subj.strip() or not t_key.strip():
+        st.warning("Test Name, Subject aur Model Answer Key bhar dein taaki niche check buttons chalu hon.")
+        return
+
+    bs = active[active["Batch"].str.strip() == pick]
+    st.markdown(f"**Step 2: {pick} ({len(bs)} students) — Har bacche ki photos upload karein**")
+
+    for i, (_, s) in enumerate(bs.iterrows(), start=1):
+        sid, name = s["Student_ID"], s["Name"]
+        saved_flag = st.session_state.get(f"aisaved_{t_name.strip()}_{sid}", False)
+        label = f"{i}. {name} ({sid})" + ("  ✅ Saved" if saved_flag else "")
+
+        with st.expander(label):
+            t_files = st.file_uploader(
+                f"{name} ki answer sheet pages (5–10 photos)",
+                type=["jpg", "jpeg", "png"],
+                accept_multiple_files=True,
+                key=f"aibf_{sid}",
+            )
+            if st.button("🤖 Check with AI", key=f"aibbtn_{sid}"):
+                if not t_files:
+                    st.error("Kam se kam 1 photo upload karein.")
+                else:
+                    try:
+                        with st.spinner(f"{name} ke {len(t_files)} pages check ho rahe hain..."):
+                            p_bytes = [_compress_for_ai_and_drive(f) for f in t_files]
+                            res = ai_evaluate_pages(p_bytes, t_key.strip(), t_max)
+                            st.session_state[f"aibres_{sid}"] = {
+                                "photos": p_bytes,
+                                "res": res,
+                            }
+                    except Exception as e:
+                        st.error(f"AI check failed: {e}")
+
+            data = st.session_state.get(f"aibres_{sid}")
+            if data:
+                res = data["res"]
+                if res.get("needs_manual_review"):
+                    st.warning("Kuch handwriting/diagram unclear tha—please double-check karein.")
+                st.json(res.get("question_wise", []))
+
+                f_marks = st.number_input(
+                    "Final Marks (edit if needed)",
+                    min_value=0.0,
+                    max_value=float(t_max),
+                    value=min(float(res.get("total_marks", 0)), float(t_max)),
+                    step=0.5,
+                    key=f"aibfm_{sid}",
+                )
+                f_fb = st.text_area(
+                    "Feedback for Parents",
+                    value=res.get("overall_feedback", ""),
+                    key=f"aibfb_{sid}",
+                )
+
+                if st.button("✅ Approve & Save (Parents ko dikhao)", key=f"aibsave_{sid}"):
+                    try:
+                        with st.spinner("Drive par photos upload aur marks save ho rahe hain..."):
+                            urls = upload_sheet_photos_to_drive(sid, t_name.strip(), data["photos"])
+                            as_df = load_sheet("AnswerSheets")
+                            sh_id = next_id(as_df, "Sheet_ID", "SH")
+                            d_iso = today_iso()
+
+                            get_ws("Marks").append_row(
+                                [d_iso, sid, name, t_name.strip(), t_subj.strip(), f_marks, t_max],
+                                value_input_option="RAW",
+                            )
+                            get_ws("AnswerSheets").append_row(
+                                [
+                                    sh_id, d_iso, sid, name, t_name.strip(), t_subj.strip(),
+                                    f_marks, t_max, f_fb.strip(),
+                                    json.dumps(res.get("question_wise", []), ensure_ascii=False),
+                                    json.dumps(urls),
+                                ],
+                                value_input_option="RAW",
+                            )
+                            st.cache_data.clear()
+                            del st.session_state[f"aibres_{sid}"]
+                            st.session_state[f"aisaved_{t_name.strip()}_{sid}"] = True
+                            flash(f"{name} ke marks ({f_marks}/{t_max}) aur answer sheet save ho gayi!")
+                            st.rerun()
+                    except Exception as e:
+                        st.error(f"Save failed: {e}")
 
 
 def page_fees():
@@ -1471,7 +1680,7 @@ students = load_sheet("Students")
 students = students.sort_values("Name", key=lambda c: c.str.lower(), kind="stable")
 
 PAGES = [
-    "👥 Students", "✅ Attendance", "📝 Marks", "💰 Fees", "📞 Enquiries",
+    "👥 Students", "✅ Attendance", "📝 Marks", "🤖 AI Check", "💰 Fees", "📞 Enquiries",
     "📢 Notices", "🧪 Exams", "📊 Reports", "➕ Add", "⚙️ Settings",
 ]
 page = st.radio("Menu", PAGES, horizontal=True, key="page", label_visibility="collapsed")
@@ -1480,13 +1689,14 @@ page = st.radio("Menu", PAGES, horizontal=True, key="page", label_visibility="co
     PAGES[0]: page_students,
     PAGES[1]: page_attendance,
     PAGES[2]: page_marks,
-    PAGES[3]: page_fees,
-    PAGES[4]: page_enquiries,
-    PAGES[5]: page_notices,
-    PAGES[6]: page_exams,
-    PAGES[7]: page_reports,
-    PAGES[8]: page_add,
-    PAGES[9]: page_settings,
+    PAGES[3]: page_ai_check,
+    PAGES[4]: page_fees,
+    PAGES[5]: page_enquiries,
+    PAGES[6]: page_notices,
+    PAGES[7]: page_exams,
+    PAGES[8]: page_reports,
+    PAGES[9]: page_add,
+    PAGES[10]: page_settings,
 }[page]()
 
 st.caption(f"App version: {APP_VERSION}")
