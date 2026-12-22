@@ -21,7 +21,7 @@ import streamlit as st
 from google.oauth2.service_account import Credentials
 
 INSTITUTE = "AIM IIT MEDICAL"
-APP_VERSION = "2026-12-15 · v9 (exams)"
+APP_VERSION = "2026-12-22 · v10 (ai-sheets)"
 SHEET_NAME = "Student_CRM_DB"
 # This app now WRITES exam attempts and exam results (it needs edit access to the sheet).
 # It only ever appends/updates rows in Attempts and Marks.
@@ -46,6 +46,10 @@ COLUMNS = {
     "Attempts": [
         "Attempt_ID", "Exam_ID", "Student_ID", "Student_Name", "Started_At", "Submitted_At", "Status",
         "Score", "Total", "Violations", "Violation_Log", "Answers", "Selfie_Start",
+    ],
+    "AnswerSheets": [
+        "Sheet_ID", "Date", "Student_ID", "Student_Name", "Test_Name", "Subject",
+        "Marks_Obtained", "Total_Marks", "Feedback", "Question_JSON", "Photo_URLs",
     ],
 }
 MAX_TRIES = 5
@@ -625,6 +629,29 @@ def progress_view(kid):
             .properties(height=200)
         )
         st.altair_chart(chart)
+
+    # Checked Answer Sheets Viewer (AI-checked sheets uploaded from CRM)
+    sheets_all = load_sheet("AnswerSheets")
+    my_sheets = sheets_all[sheets_all["Student_ID"] == sid].copy()
+    if not my_sheets.empty:
+        st.markdown("### 📄 Checked Answer Sheets")
+        for _, sh in my_sheets.iloc[::-1].iterrows():
+            title = f"{sh['Test_Name']} ({sh['Subject']}) — {sh['Marks_Obtained']}/{sh['Total_Marks']} ({sh['Date']})"
+            with st.expander(title):
+                if sh["Feedback"].strip():
+                    st.info(f"**Teacher / AI Feedback:** {sh['Feedback']}")
+                try:
+                    q_list = json.loads(sh["Question_JSON"] or "[]")
+                    if q_list:
+                        st.dataframe(pd.DataFrame(q_list), hide_index=True)
+                except Exception:
+                    pass
+                try:
+                    urls = json.loads(sh["Photo_URLs"] or "[]")
+                    for idx, u in enumerate(urls, start=1):
+                        st.image(u, caption=f"Page {idx}", use_container_width=True)
+                except Exception:
+                    st.caption("Photos load nahi ho payi.")
 
 
 NOTICE_ICON = {"exam": "📝", "exam / test": "📝", "holiday": "🏖️", "ptm": "👨‍👩‍👧", "notice": "📢"}
