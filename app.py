@@ -29,7 +29,7 @@ import extra_streamlit_components as stx
 # ----------------------------------------------------------------------------
 INSTITUTE = "AIM IIT MEDICAL"
 SCHEMA_VERSION = 10  # bumped for AnswerSheets tab
-APP_VERSION = "2026-12-22 · v11 (ai-check)"
+APP_VERSION = "2026-12-22 · v12 (ai-check-pdf)"
 SHEET_NAME = "Student_CRM_DB"
 SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
@@ -599,18 +599,27 @@ def upload_sheet_photos_to_drive(student_id, test_name, photo_bytes_list):
     return urls
 
 
-def ai_evaluate_pages(photo_bytes_list, model_answer_key, max_marks):
+def ai_evaluate_pages(photo_bytes_list, model_answer_key_text, max_marks, key_file_bytes=None, key_mime=None):
     api_key = _get_gemini_api_key()
     if not api_key:
         raise ValueError("GEMINI_API_KEY set nahi hai.")
     client = genai.Client(api_key=api_key)
-    contents = [types.Part.from_bytes(data=b, mime_type="image/jpeg") for b in photo_bytes_list]
+    contents = []
+
+    if key_file_bytes and key_mime:
+        contents.append("MODEL ANSWER KEY (attached file):")
+        contents.append(types.Part.from_bytes(data=key_file_bytes, mime_type=key_mime))
+
+    if model_answer_key_text:
+        contents.append(f"MODEL ANSWER KEY (text notes):\n{model_answer_key_text}")
+
+    contents.append("STUDENT ANSWER SHEET PAGES:")
+    for b in photo_bytes_list:
+        contents.append(types.Part.from_bytes(data=b, mime_type="image/jpeg"))
+
     prompt = f"""
     You are an exam evaluator for CBSE/State Board/JEE/NEET coaching.
-    Evaluate the handwritten student answer sheet pages against this Model Answer Key.
-
-    MODEL ANSWER KEY:
-    {model_answer_key}
+    Evaluate the handwritten student answer sheet pages against the provided Model Answer Key.
 
     Maximum Marks: {max_marks}
 
@@ -896,9 +905,15 @@ def page_ai_check():
         t_name = c1.text_input("Test Name", placeholder="Weekly Test 1", key="aib_test")
         t_subj = c2.text_input("Subject", placeholder="Physics", key="aib_subj")
         t_max = c3.number_input("Max Marks", min_value=1.0, value=25.0, step=1.0, key="aib_max")
+
+        key_file = st.file_uploader(
+            "📄 Upload Model Answer Key (PDF ya Photo)",
+            type=["pdf", "jpg", "jpeg", "png"],
+            key="aib_key_file",
+        )
         t_key = st.text_area(
-            "Model Answer Key (poori batch ke liye same)",
-            height=120,
+            "Ya Answer Key text mein likhein (optional agar PDF upload ki hai)",
+            height=90,
             placeholder="Q1: Ohm's law... (2M)\nQ2: ...",
             key="aib_key",
         )
@@ -907,9 +922,15 @@ def page_ai_check():
         st.info("Upar se batch select karein, phir neeche har bacche ki photos upload karein.")
         return
 
-    if not t_name.strip() or not t_subj.strip() or not t_key.strip():
-        st.warning("Test Name, Subject aur Model Answer Key bhar dein taaki niche check buttons chalu hon.")
+    if not t_name.strip() or not t_subj.strip() or (not key_file and not t_key.strip()):
+        st.warning("Test Name, Subject aur Model Answer Key (PDF/Photo ya Text) daal dein taaki niche check buttons chalu hon.")
         return
+
+    key_bytes = key_file.getvalue() if key_file else None
+    key_mime = None
+    if key_file:
+        fname = key_file.name.lower()
+        key_mime = "application/pdf" if fname.endswith(".pdf") else ("image/png" if fname.endswith(".png") else "image/jpeg")
 
     bs = active[active["Batch"].str.strip() == pick]
     st.markdown(f"**Step 2: {pick} ({len(bs)} students) — Har bacche ki photos upload karein**")
@@ -933,7 +954,7 @@ def page_ai_check():
                     try:
                         with st.spinner(f"{name} ke {len(t_files)} pages check ho rahe hain..."):
                             p_bytes = [_compress_for_ai_and_drive(f) for f in t_files]
-                            res = ai_evaluate_pages(p_bytes, t_key.strip(), t_max)
+                            res = ai_evaluate_pages(p_bytes, t_key.strip(), t_max, key_bytes, key_mime)
                             st.session_state[f"aibres_{sid}"] = {
                                 "photos": p_bytes,
                                 "res": res,
