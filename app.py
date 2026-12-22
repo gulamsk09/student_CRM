@@ -16,6 +16,7 @@ import gspread
 import pandas as pd
 import streamlit as st
 from google import genai
+from google.cloud import storage
 from google.genai import types
 from google.oauth2.service_account import Credentials
 from googleapiclient.discovery import build
@@ -29,7 +30,7 @@ import extra_streamlit_components as stx
 # ----------------------------------------------------------------------------
 INSTITUTE = "AIM IIT MEDICAL"
 SCHEMA_VERSION = 10  # bumped for AnswerSheets tab
-APP_VERSION = "2026-12-22 · v13 (gemini-3.5-flash-lite)"
+APP_VERSION = "2026-12-22 · v14 (gcs-upload + gemini-3.5-flash-lite)"
 SHEET_NAME = "Student_CRM_DB"
 SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
@@ -546,7 +547,7 @@ def parent_app_url():
 
 
 # ----------------------------------------------------------------------------
-# AI Check & Google Drive Upload Helpers
+# AI Check & Google Cloud Storage (GCS) Upload Helpers
 # ----------------------------------------------------------------------------
 def _compress_for_ai_and_drive(uploaded_file, max_size=(1280, 1280), quality=80):
     img = Image.open(uploaded_file).convert("RGB")
@@ -566,6 +567,16 @@ def _get_drive_folder_id():
         return ""
 
 
+def _get_gcs_bucket_name():
+    val = os.environ.get("GCS_BUCKET_NAME", "").strip()
+    if val:
+        return val
+    try:
+        return str(st.secrets.get("gcs_bucket_name", "")).strip() or "aim-answer-sheets-nagpur"
+    except Exception:
+        return "aim-answer-sheets-nagpur"
+
+
 def _get_gemini_api_key():
     val = os.environ.get("GEMINI_API_KEY", "").strip()
     if val:
@@ -577,25 +588,16 @@ def _get_gemini_api_key():
 
 
 def upload_sheet_photos_to_drive(student_id, test_name, photo_bytes_list):
-    folder_id = _get_drive_folder_id()
-    if not folder_id:
-        raise ValueError("DRIVE_FOLDER_ID set nahi hai.")
-    drive = build("drive", "v3", credentials=_credentials(), cache_discovery=False)
+    bucket_name = _get_gcs_bucket_name()
+    client = storage.Client(credentials=_credentials(), project="aim-crm-and-parents")
+    bucket = client.bucket(bucket_name)
     urls = []
     safe_test = re.sub(r"[^a-zA-Z0-9_-]", "_", test_name)[:30]
     for i, b in enumerate(photo_bytes_list, start=1):
-        meta = {
-            "name": f"{student_id}_{safe_test}_p{i}.jpg",
-            "parents": [folder_id],
-        }
-        media = MediaIoBaseUpload(io.BytesIO(b), mimetype="image/jpeg", resumable=False)
-        f = drive.files().create(body=meta, media_body=media, fields="id").execute()
-        fid = f["id"]
-        drive.permissions().create(
-            fileId=fid,
-            body={"type": "anyone", "role": "reader"},
-        ).execute()
-        urls.append(f"https://drive.google.com/uc?export=view&id={fid}")
+        blob_name = f"{student_id}/{safe_test}_p{i}.jpg"
+        blob = bucket.blob(blob_name)
+        blob.upload_from_string(b, content_type="image/jpeg")
+        urls.append(f"https://storage.googleapis.com/{bucket_name}/{blob_name}")
     return urls
 
 
@@ -985,7 +987,7 @@ def page_ai_check():
 
                 if st.button("✅ Approve & Save (Parents ko dikhao)", key=f"aibsave_{sid}"):
                     try:
-                        with st.spinner("Drive par photos upload aur marks save ho rahe hain..."):
+                        with st.spinner("Cloud Storage par photos upload aur marks save ho rahe hain..."):
                             urls = upload_sheet_photos_to_drive(sid, t_name.strip(), data["photos"])
                             as_df = load_sheet("AnswerSheets")
                             sh_id = next_id(as_df, "Sheet_ID", "SH")
