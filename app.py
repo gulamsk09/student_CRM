@@ -35,6 +35,8 @@ SHEET_NAME = "Student_CRM_DB"
 SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
     "https://www.googleapis.com/auth/drive",
+        "https://www.googleapis.com/auth/devstorage.read_write",
+
 ]
 COLUMNS = {
     "Students": [
