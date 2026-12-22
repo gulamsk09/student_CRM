@@ -35,8 +35,7 @@ SHEET_NAME = "Student_CRM_DB"
 SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
     "https://www.googleapis.com/auth/drive",
-        "https://www.googleapis.com/auth/devstorage.read_write",
-
+    "https://www.googleapis.com/auth/devstorage.read_write",
 ]
 COLUMNS = {
     "Students": [
@@ -268,7 +267,7 @@ def get_ws(title):
     return get_spreadsheet(SCHEMA_VERSION).worksheet(title)
 
 
-@st.cache_data(ttl=60, show_spinner=False)
+@st.cache_data(ttl=300, show_spinner=False)
 def load_sheet(title: str) -> pd.DataFrame:
     values = get_ws(title).get_all_values()
     cols = COLUMNS[title]
@@ -1676,7 +1675,7 @@ def page_settings():
         flash("Old PINs are now stored securely. Parents can keep using the same PIN.")
         st.rerun()
     st.markdown("**🔄 Refresh data**")
-    st.caption("Data is cached for 60 seconds. Use this if you edited the Google Sheet by hand.")
+    st.caption("Data is cached for 5 minutes. Use this if you edited the Google Sheet by hand.")
     if st.button("Refresh now"):
         st.cache_data.clear()
         st.rerun()
