@@ -2,31 +2,32 @@ import base64
 import hashlib
 import hmac
 import html
+import io
 import json
 import os
+import random
 import re
 import secrets
+import threading
 import time
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
+from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
+import altair as alt
+import extra_streamlit_components as stx
 import gspread
 import pandas as pd
 import streamlit as st
 from google.oauth2.service_account import Credentials
-from gspread.utils import rowcol_to_a1
-from PIL import Image
-import extra_streamlit_components as stx
 
-# ----------------------------------------------------------------------------
-# Config
-# ----------------------------------------------------------------------------
 INSTITUTE = "AIM IIT MEDICAL"
-APP_VERSION = "2026-12-22 · parent-v6 (settings + pin-change + gcs-sheets)"
+APP_VERSION = "2026-12-22 · v11 (settings-pin)"
 SHEET_NAME = "Student_CRM_DB"
+# This app now WRITES exam attempts, exam results, and updated parent PINs.
 SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
-    "https://www.googleapis.com/auth/drive",
+    "https://www.googleapis.com/auth/drive.readonly",
 ]
 COLUMNS = {
     "Students": [
@@ -37,26 +38,25 @@ COLUMNS = {
     "Attendance": ["Date", "Student_ID", "Student_Name", "Status"],
     "Fees": ["Date", "Student_ID", "Student_Name", "Amount_Paid", "Note", "Receipt_No", "Collected_By"],
     "Notices": ["Notice_ID", "Date", "Title", "Message", "Batch", "Type", "Valid_Till"],
+    "Exams": [
+        "Exam_ID", "Title", "Subject", "Batch", "Start_At", "End_At", "Duration_Min", "Status",
+        "Marks_Per_Q", "Negative", "Show_Answers", "Max_Violations", "Require_Selfie", "Created_At",
+    ],
+    "Questions": ["Question_ID", "Exam_ID", "Question", "A", "B", "C", "D", "Correct", "Marks"],
+    "Attempts": [
+        "Attempt_ID", "Exam_ID", "Student_ID", "Student_Name", "Started_At", "Submitted_At", "Status",
+        "Score", "Total", "Violations", "Violation_Log", "Answers", "Selfie_Start",
+    ],
     "AnswerSheets": [
         "Sheet_ID", "Date", "Student_ID", "Student_Name", "Test_Name", "Subject",
         "Marks_Obtained", "Total_Marks", "Feedback", "Question_JSON", "Photo_URLs",
     ],
 }
+MAX_TRIES = 5
+LOCK_SECONDS = 15 * 60
+HELP_WHATSAPP = "918446209780"
 PIN_PREFIX = "pbkdf2$"
 TZ = ZoneInfo("Asia/Kolkata")
-
-
-def now():
-    return datetime.now(TZ)
-
-
-def today_iso():
-    return now().strftime("%Y-%m-%d")
-
-
-# ----------------------------------------------------------------------------
-# Page & Mobile-Friendly Styling
-# ----------------------------------------------------------------------------
 _HERE = os.path.dirname(os.path.abspath(__file__))
 LOGO = next(
     (os.path.join(_HERE, f) for f in ("logo.png", "logo.jpg", "logo.jpeg") if os.path.exists(os.path.join(_HERE, f))),
@@ -67,6 +67,8 @@ LOGO = next(
 def _page_icon():
     if LOGO:
         try:
+            from PIL import Image
+
             return Image.open(LOGO)
         except Exception:
             pass
@@ -74,20 +76,21 @@ def _page_icon():
 
 
 st.set_page_config(page_title=f"{INSTITUTE} - Parent Portal", page_icon=_page_icon(), layout="centered")
-
 st.markdown(
     """
 <style>
-.block-container {padding: 3.8rem 0.8rem 3rem 0.8rem; max-width: 700px;}
-div[data-testid="stHorizontalBlock"] {flex-wrap: nowrap !important; gap: 0.5rem;}
-div[data-testid="stHorizontalBlock"] > div,
-div[data-testid="stColumn"] {min-width: 0 !important;}
-.stButton > button, .stFormSubmitButton > button {width: 100%; border-radius: 0.6rem; font-weight: 600;}
+.block-container {padding: 4.2rem 0.8rem 3rem 0.8rem; max-width: 720px;}
+.stButton > button, .stFormSubmitButton > button, .stDownloadButton > button {width: 100%; border-radius: 0.6rem; font-weight: 600;}
 .badge {display:inline-block; padding:0.15rem 0.6rem; border-radius:999px; font-size:0.8rem;
         font-weight:700; color:#fff;}
-.b-green {background:#16a34a;} .b-red {background:#dc2626;} .b-grey {background:#6b7280;}
+div[data-testid="stHorizontalBlock"] {flex-wrap: nowrap !important; gap: 0.5rem;}
+div[data-testid="stHorizontalBlock"] > div, div[data-testid="stColumn"] {min-width: 0 !important;}
+.b-green {background:#16a34a;} .b-red {background:#dc2626;} .b-grey {background:#6b7280;} .b-blue {background:#2563eb;}
+.b-amber {background:#d97706;}
+.pbtn {display:block; text-align:center; padding:0.6rem 0.4rem; border-radius:0.6rem; font-weight:600;
+       text-decoration:none !important; color:#fff !important; margin:0.3rem 0;}
+.p-wa {background:#16a34a;} .p-upi {background:#7c3aed;}
 .sub {color:#6b7280; font-size:0.85rem;}
-div[role="radiogroup"] {gap:0.4rem; flex-wrap:wrap;}
 </style>
 """,
     unsafe_allow_html=True,
@@ -95,419 +98,61 @@ div[role="radiogroup"] {gap:0.4rem; flex-wrap:wrap;}
 
 
 def header(subtitle):
-    img = "<span style='font-size:2.1rem;'>🎓</span>"
+    """Logo (if logo.png is in the repo) + institute name + page subtitle."""
+    img = "<span style='font-size:2.2rem;'>🎓</span>"
     if LOGO:
         mime = "image/png" if LOGO.lower().endswith(".png") else "image/jpeg"
         with open(LOGO, "rb") as f:
             b64 = base64.b64encode(f.read()).decode()
         img = (
             f'<img src="data:{mime};base64,{b64}" '
-            'style="height:56px; width:auto; object-fit:contain; border-radius:8px;">'
+            'style="height:64px; width:auto; object-fit:contain; border-radius:8px;">'
         )
     st.markdown(
         '<div style="display:flex; align-items:center; gap:0.8rem; margin-bottom:0.6rem;">'
-        f'{img}<div><div style="font-size:1.5rem; font-weight:800; line-height:1.15;">{INSTITUTE}</div>'
+        f'{img}<div><div style="font-size:1.6rem; font-weight:800; line-height:1.15;">{INSTITUTE}</div>'
         f'<div style="opacity:0.8;">{subtitle}</div></div></div>',
         unsafe_allow_html=True,
     )
 
 
-# ----------------------------------------------------------------------------
-# Google Sheets Connection
-# ----------------------------------------------------------------------------
-def _credentials():
-    try:
-        if "gcp_service_account" in st.secrets:
-            return Credentials.from_service_account_info(
-                dict(st.secrets["gcp_service_account"]), scopes=SCOPES
-            )
-    except Exception:
-        pass
-    return Credentials.from_service_account_file("credentials.json", scopes=SCOPES)
-
-
-@st.cache_resource(show_spinner=False)
-def get_spreadsheet():
-    client = gspread.authorize(_credentials())
-    return client.open(SHEET_NAME)
-
-
-def get_ws(title):
-    return get_spreadsheet().worksheet(title)
-
-
-@st.cache_data(ttl=60, show_spinner=False)
-def load_sheet(title: str) -> pd.DataFrame:
-    try:
-        values = get_ws(title).get_all_values()
-    except Exception:
-        return pd.DataFrame(columns=COLUMNS[title])
-    cols = COLUMNS[title]
-    if len(values) <= 1:
-        return pd.DataFrame(columns=cols)
-    rows = [r + [""] * (len(cols) - len(r)) for r in values[1:]]
-    df = pd.DataFrame([r[: len(cols)] for r in rows], columns=cols)
-    return df[df.iloc[:, 0].str.strip() != ""].reset_index(drop=True)
-
-
-# ----------------------------------------------------------------------------
-# Security & PIN Helpers
-# ----------------------------------------------------------------------------
-def _hash_pin(pin: str) -> str:
-    salt = secrets.token_hex(8)
-    dk = hashlib.pbkdf2_hmac("sha256", pin.encode(), salt.encode(), 120_000).hex()
-    return f"{PIN_PREFIX}{salt}${dk}"
-
-
-def _verify_pin(pin: str, stored: str) -> bool:
-    stored = str(stored).strip()
-    if not stored:
-        return False
-    if stored.startswith(PIN_PREFIX):
-        try:
-            _, salt, dk_hex = stored.split("$")
-            new_dk = hashlib.pbkdf2_hmac("sha256", pin.encode(), salt.encode(), 120_000).hex()
-            return hmac.compare_digest(new_dk, dk_hex)
-        except Exception:
-            return False
-    return hmac.compare_digest(pin.encode(), stored.encode())
-
-
-def _cookie_token(phone: str, stored_pin: str) -> str:
-    return hmac.new(str(stored_pin).encode(), f"aim_parent_{phone}".encode(), hashlib.sha256).hexdigest()
-
-
-def num(x):
-    try:
-        return float(str(x).replace(",", "").strip() or 0)
-    except ValueError:
-        return 0.0
-
-
-def money(x):
-    return f"₹{x:,.0f}" if float(x).is_integer() else f"₹{x:,.2f}"
-
-
-# ----------------------------------------------------------------------------
-# Parent Login Gate (with 24-hour cookie session)
-# ----------------------------------------------------------------------------
-cookie_manager = stx.CookieManager(key="aim_parent_cookies")
-
-
-def parent_gate(students_df: pd.DataFrame):
-    if st.session_state.get("parent_phone"):
-        return st.session_state["parent_phone"]
-
-    # Check saved cookie
-    saved_phone = cookie_manager.get("aim_parent_phone")
-    saved_tok = cookie_manager.get("aim_parent_token")
-    if saved_phone and saved_tok:
-        match = students_df[students_df["Parent_Phone"].str.strip() == str(saved_phone).strip()]
-        if not match.empty:
-            stored_pin = match.iloc[0]["Parent_PIN"].strip()
-            if stored_pin and hmac.compare_digest(str(saved_tok), _cookie_token(str(saved_phone).strip(), stored_pin)):
-                st.session_state["parent_phone"] = str(saved_phone).strip()
-                return st.session_state["parent_phone"]
-
-    header("Parent Portal Login")
-    with st.form("parent_login"):
-        phone = st.text_input("Registered Parent Mobile Number (10 digits)", max_chars=10)
-        pin = st.text_input("Login PIN / Password", type="password", max_chars=10)
-        go = st.form_submit_button("Login")
-
-    if go:
-        ph = phone.strip()
-        pn = pin.strip()
-        if not re.fullmatch(r"\d{10}", ph):
-            st.error("Please enter a valid 10-digit mobile number.")
-        else:
-            match = students_df[students_df["Parent_Phone"].str.strip() == ph]
-            if match.empty:
-                st.error("Is mobile number se koi student registered nahi hai.")
-            else:
-                stored_pin = match.iloc[0]["Parent_PIN"].strip()
-                if not stored_pin:
-                    st.error("Aapka PIN abhi set nahi hua hai. Kripya coaching office se sampark karein.")
-                elif _verify_pin(pn, stored_pin):
-                    st.session_state["parent_phone"] = ph
-                    cookie_manager.set("aim_parent_phone", ph, expires_at=datetime.now() + timedelta(hours=24))
-                    cookie_manager.set("aim_parent_token", _cookie_token(ph, stored_pin), expires_at=datetime.now() + timedelta(hours=24))
-                    st.rerun()
-                else:
-                    time.sleep(1.0)
-                    st.error("Galat PIN. Kripya dobara koshish karein.")
-    st.stop()
-
-
-# ----------------------------------------------------------------------------
-# Pages
-# ----------------------------------------------------------------------------
-def page_overview(student, att_df, marks_df, fees_df):
-    sid = student["Student_ID"]
-    name = student["Name"]
-    st.subheader(f"👋 {name}")
-    st.caption(f"ID: {sid} · Batch: {student['Batch']}" + (f" · {student['Branch']}" if student['Branch'].strip() else ""))
-
-    # Attendance summary
-    a = att_df[att_df["Student_ID"] == sid]
-    total_days = len(a)
-    present_days = int((a["Status"] == "Present").sum()) if total_days else 0
-    att_pct = f"{present_days / total_days * 100:.1f}%" if total_days else "—"
-
-    # Marks summary
-    m = marks_df[marks_df["Student_ID"] == sid].copy()
-    m["Marks_Obtained"] = pd.to_numeric(m["Marks_Obtained"], errors="coerce")
-    m["Total_Marks"] = pd.to_numeric(m["Total_Marks"], errors="coerce")
-    m = m.dropna(subset=["Marks_Obtained", "Total_Marks"])
-    m = m[m["Total_Marks"] > 0]
-    overall_pct = f"{m['Marks_Obtained'].sum() / m['Total_Marks'].sum() * 100:.1f}%" if not m.empty else "—"
-
-    # Fees summary
-    total_fee = num(student["Total_Fee"])
-    paid_fee = float(sum(num(x) for x in fees_df.loc[fees_df["Student_ID"] == sid, "Amount_Paid"]))
-    rem_fee = max(total_fee - paid_fee, 0.0)
-
-    c1, c2, c3 = st.columns(3)
-    c1.metric("Attendance", att_pct)
-    c2.metric("Overall Marks", overall_pct)
-    c3.metric("Fee Pending", money(rem_fee) if total_fee > 0 else "—")
-
-    # Today's attendance badge
-    td = a[a["Date"] == today_iso()]
-    if not td.empty:
-        status = td.iloc[-1]["Status"]
-        cls = "b-green" if status == "Present" else "b-red"
-        st.markdown(f"**Aaj ki Attendance:** <span class='badge {cls}'>{html.escape(status)}</span>", unsafe_allow_html=True)
-    else:
-        st.markdown("**Aaj ki Attendance:** <span class='badge b-grey'>Not marked yet</span>", unsafe_allow_html=True)
-
-
-def page_attendance(student, att_df):
-    st.subheader("📅 Attendance History")
-    sid = student["Student_ID"]
-    a = att_df[att_df["Student_ID"] == sid].copy()
-    if a.empty:
-        st.info("Abhi koi attendance record nahi hai.")
-        return
-    a = a.sort_values("Date", ascending=False)
-    total_days = len(a)
-    present_days = int((a["Status"] == "Present").sum())
-    c1, c2, c3 = st.columns(3)
-    c1.metric("Total Days", total_days)
-    c2.metric("Present", present_days)
-    c3.metric("Absent", total_days - present_days)
-    st.dataframe(a[["Date", "Status"]], hide_index=True, use_container_width=True)
-
-
-def page_marks(student, marks_df):
-    st.subheader("📝 Test Marks")
-    sid = student["Student_ID"]
-    m = marks_df[marks_df["Student_ID"] == sid].copy()
-    if m.empty:
-        st.info("Abhi koi test marks record nahi hain.")
-        return
-    m["Marks_Obtained"] = pd.to_numeric(m["Marks_Obtained"], errors="coerce")
-    m["Total_Marks"] = pd.to_numeric(m["Total_Marks"], errors="coerce")
-    m = m.dropna(subset=["Marks_Obtained", "Total_Marks"])
-    m["Percent"] = (m["Marks_Obtained"] / m["Total_Marks"] * 100).round(1)
-    m = m.sort_values("Date", ascending=False)
-    st.dataframe(
-        m[["Date", "Test_Name", "Subject", "Marks_Obtained", "Total_Marks", "Percent"]],
-        hide_index=True,
-        use_container_width=True,
+def footer():
+    st.markdown(
+        f"""
+<div style="margin-top:2rem; padding-top:0.8rem; border-top:1px solid rgba(128,128,128,0.4);
+            font-size:0.85rem; line-height:1.6; text-align:center; opacity:0.9;">
+<b>{INSTITUTE}</b><br>
+📍 <b>Branch 1:</b> 2nd Floor, Shakambari Stationery, Nandanvan Cement Road, Nagpur<br>
+📞 <a href="tel:+918446209780">8446209780</a><br>
+📍 <b>Branch 2:</b> Pl. No. 95, Vaishali Nagar Main Road, Opp. OLIVE Hospital, Nagpur<br>
+📞 <a href="tel:+917721002907">7721002907</a>
+</div>
+""",
+        unsafe_allow_html=True,
     )
 
 
-def page_answer_sheets(student, sheets_df):
-    st.subheader("📄 Checked Answer Sheets")
-    sid = student["Student_ID"]
-    s_df = sheets_df[sheets_df["Student_ID"] == sid].copy()
-    if s_df.empty:
-        st.info("Abhi koi checked answer sheet upload nahi hui hai.")
-        return
-    s_df = s_df.sort_values("Date", ascending=False)
-    for _, row in s_df.iterrows():
-        with st.expander(f"📄 {row['Test_Name']} ({row['Subject']}) · {row['Marks_Obtained']}/{row['Total_Marks']} · {row['Date']}"):
-            if row["Feedback"].strip():
-                st.info(f"**Teacher Feedback:** {row['Feedback']}")
-            # Question-wise breakdown
-            try:
-                q_list = json.loads(row["Question_JSON"]) if row["Question_JSON"].strip() else []
-                if q_list:
-                    st.markdown("**Question-wise Marks:**")
-                    st.dataframe(pd.DataFrame(q_list), hide_index=True, use_container_width=True)
-            except Exception:
-                pass
-            # Uploaded photos from GCS
-            try:
-                urls = json.loads(row["Photo_URLs"]) if row["Photo_URLs"].strip() else []
-                for idx, u in enumerate(urls, start=1):
-                    st.image(u, caption=f"Page {idx}", use_container_width=True)
-            except Exception:
-                st.caption("Photos load karne mein dikkat aayi.")
-
-
-def page_fees(student, fees_df):
-    st.subheader("💰 Fees Status")
-    sid = student["Student_ID"]
-    total = num(student["Total_Fee"])
-    ph = fees_df[fees_df["Student_ID"] == sid].copy()
-    paid = float(sum(num(x) for x in ph["Amount_Paid"]))
-    rem = max(total - paid, 0.0)
-    c1, c2, c3 = st.columns(3)
-    c1.metric("Total Fee", money(total) if total > 0 else "—")
-    c2.metric("Paid", money(paid))
-    c3.metric("Remaining", money(rem) if total > 0 else "—")
-    if ph.empty:
-        st.info("Abhi koi fee payment record nahi hai.")
-    else:
-        st.dataframe(ph[["Date", "Amount_Paid", "Receipt_No", "Note"]], hide_index=True, use_container_width=True)
-
-
-def page_notices(student, notices_df):
-    st.subheader("📢 Notices & Schedule")
-    batch = student["Batch"].strip()
-    today = today_iso()
-    if notices_df.empty:
-        st.info("Abhi koi notice nahi hai.")
-        return
-    n = notices_df[
-        (notices_df["Batch"].str.strip().isin(["All batches", batch, ""]))
-        & ((notices_df["Valid_Till"].str.strip() == "") | (notices_df["Valid_Till"].str.strip() >= today))
-    ].iloc[::-1]
-    if n.empty:
-        st.info("Aapki batch ke liye abhi koi active notice nahi hai.")
-        return
-    for _, row in n.iterrows():
-        with st.container(border=True):
-            st.markdown(
-                f"**{html.escape(row['Title'])}**<br>"
-                f"<span class='sub'>{html.escape(row['Type'])} · {html.escape(row['Date'])}</span>",
-                unsafe_allow_html=True,
-            )
-            if row["Message"].strip():
-                st.write(row["Message"])
-
-
-def page_settings(parent_phone: str):
-    st.subheader("⚙️ Settings")
-    st.markdown("**🔑 Change Login PIN**")
-    st.caption("Apna current PIN daal kar naya 6-digit PIN set karein. Yeh change aapke sabhi registered bachon (siblings) ke login par apply hoga.")
-
-    with st.form("change_parent_pin", clear_on_submit=True):
-        cur_pin = st.text_input("Current PIN", type="password", max_chars=10)
-        new_pin = st.text_input("New PIN (6 digits)", type="password", max_chars=6)
-        confirm_pin = st.text_input("Confirm New PIN", type="password", max_chars=6)
-        ok = st.form_submit_button("Update PIN")
-
-    if ok:
-        ws = get_ws("Students")
-        all_vals = ws.get_all_values()
-        if not all_vals:
-            st.error("Sheet khali hai.")
-            return
-        headers = all_vals[0]
-        ph_idx = headers.index("Parent_Phone")
-        pin_idx = headers.index("Parent_PIN")
-
-        matched_rows = [
-            i + 1
-            for i, r in enumerate(all_vals[1:], start=1)
-            if len(r) > ph_idx and r[ph_idx].strip() == parent_phone
-        ]
-        if not matched_rows:
-            st.error("Account nahi mila.")
-            return
-
-        first_row = all_vals[matched_rows[0] - 1]
-        stored_pin = first_row[pin_idx].strip() if len(first_row) > pin_idx else ""
-
-        if not _verify_pin(cur_pin.strip(), stored_pin):
-            st.error("Current PIN galat hai.")
-        elif not re.fullmatch(r"\d{6}", new_pin.strip()):
-            st.error("New PIN exactly 6 digits ka hona chahiye (sirf numbers).")
-        elif new_pin.strip() != confirm_pin.strip():
-            st.error("New PIN aur Confirm New PIN match nahi kar rahe.")
-        else:
-            hashed = _hash_pin(new_pin.strip())
-            ws.batch_update(
-                [{"range": rowcol_to_a1(r, pin_idx + 1), "values": [[hashed]]} for r in matched_rows]
-            )
-            cookie_manager.set("aim_parent_token", _cookie_token(parent_phone, hashed), expires_at=datetime.now() + timedelta(hours=24))
-            st.cache_data.clear()
-            st.success("✅ PIN successfully update ho gaya! Agli baar naye PIN se login karein.")
-
-    st.markdown("---")
-    if st.button("🔄 Refresh Data"):
-        st.cache_data.clear()
-        st.rerun()
-    st.caption(f"App version: {APP_VERSION}")
-
-
-# ----------------------------------------------------------------------------
-# Main App
-# ----------------------------------------------------------------------------
-students_df = load_sheet("Students")
-parent_phone = parent_gate(students_df)
-
-my_kids = students_df[students_df["Parent_Phone"].str.strip() == parent_phone].reset_index(drop=True)
-if my_kids.empty:
-    st.error("Is number se koi student record nahi mila.")
-    st.stop()
-
-top, out = st.columns([4, 1])
-with top:
-    header("Parent Portal")
-if out.button("Logout"):
+def _secret(name, default=""):
     try:
-        cookie_manager.delete("aim_parent_phone")
-        cookie_manager.delete("aim_parent_token")
+        return str(st.secrets.get(name, default))
     except Exception:
-        pass
-    st.session_state.clear()
-    st.rerun()
+        return default
 
-if len(my_kids) > 1:
-    kid_map = {f"{r['Name']} ({r['Batch']})": idx for idx, r in my_kids.iterrows()}
-    pick_kid = st.selectbox("Select Student", list(kid_map.keys()))
-    student = my_kids.iloc[kid_map[pick_kid]]
-else:
-    student = my_kids.iloc[0]
 
-att_df = load_sheet("Attendance")
-marks_df = load_sheet("Marks")
-fees_df = load_sheet("Fees")
-notices_df = load_sheet("Notices")
-sheets_df = load_sheet("AnswerSheets")
+def pbtn(label, href, cls):
+    return f'<a class="pbtn {cls}" href="{html.escape(href, quote=True)}" target="_blank" rel="noopener">{label}</a>'
 
-PAGES = [
-    "🏠 Overview",
-    "📄 Answer Sheets",
-    "📅 Attendance",
-    "📝 Marks",
-    "💰 Fees",
-    "📢 Notices",
-    "⚙️ Settings",
-]
-page = st.radio("Menu", PAGES, horizontal=True, key="parent_page", label_visibility="collapsed")
 
-if page == PAGES[0]:
-    page_overview(student, att_df, marks_df, fees_df)
-elif page == PAGES[1]:
-    page_answer_sheets(student, sheets_df)
-elif page == PAGES[2]:
-    page_attendance(student, att_df)
-elif page == PAGES[3]:
-    page_marks(student, marks_df)
-elif page == PAGES[4]:
-    page_fees(student, fees_df)
-elif page == PAGES[5]:
-    page_notices(student, notices_df)
-elif page == PAGES[6]:
-    page_settings(parent_phone)
+def help_number():
+    return re.sub(r"\D", "", _secret("help_whatsapp", HELP_WHATSAPP)) or HELP_WHATSAPP
 
-st.caption(f"App version: {APP_VERSION}")
 
+def ask_teacher(kid=None):
+    if kid is not None:
+        msg = f"Hello, I am the parent of {kid['Name']} ({kid['Batch']}). I have a query: "
+    else:
+        msg = "Hello, I need help with the Parent Portal login. "
+    url = f"https://wa.me/{help_number()}?text={quote(msg, safe='')}"
     st.markdown(pbtn("💬 Ask Teacher on WhatsApp", url, "p-wa"), unsafe_allow_html=True)
 
 
@@ -586,6 +231,12 @@ def norm_phone(series):
     return series.str.replace(r"\D", "", regex=True).str[-10:]
 
 
+def hash_pin(pin):
+    salt = secrets.token_hex(8)
+    dk = hashlib.pbkdf2_hmac("sha256", pin.encode(), salt.encode(), 120_000).hex()
+    return f"{PIN_PREFIX}{salt}${dk}"
+
+
 try:
     students = load_sheet("Students")
 except Exception as e:
@@ -662,7 +313,7 @@ def verify_pin(pin, stored):
     stored = stored.strip()
     if not stored or not pin:
         return False
-    if stored.startswith("pbkdf2$"):
+    if stored.startswith(PIN_PREFIX):
         try:
             _, salt, want = stored.split("$", 2)
         except ValueError:
@@ -1044,6 +695,44 @@ def notices_view(kid):
             )
             if r["Message"].strip():
                 st.write(r["Message"])
+
+
+def settings_view(kid):
+    st.markdown("### 🔐 Change Login PIN")
+    st.caption(f"Registered Mobile: **{kid['Parent_Phone']}**")
+    with st.form("change_pin_form", clear_on_submit=True):
+        cur_pin = st.text_input("Current PIN", type="password", max_chars=6, placeholder="Enter current 6-digit PIN")
+        new_pin = st.text_input("New PIN (6 digits)", type="password", max_chars=6, placeholder="Enter new 6-digit PIN")
+        confirm_pin = st.text_input("Confirm New PIN", type="password", max_chars=6, placeholder="Re-enter new 6-digit PIN")
+        save_btn = st.form_submit_button("Update PIN")
+
+    if save_btn:
+        cur_pin = cur_pin.strip()
+        new_pin = new_pin.strip()
+        confirm_pin = confirm_pin.strip()
+
+        if not verify_pin(cur_pin, kid["Parent_PIN"]):
+            st.error("Current PIN galat hai. Please dobara check karein.")
+        elif not re.fullmatch(r"\d{6}", new_pin):
+            st.error("Naya PIN exactly 6 digits ka number hona chahiye.")
+        elif new_pin != confirm_pin:
+            st.error("New PIN aur Confirm PIN match nahi kar rahe hain.")
+        elif new_pin == cur_pin:
+            st.warning("Naya PIN purane PIN se alag hona chahiye.")
+        else:
+            try:
+                hashed = hash_pin(new_pin)
+                parent_phone = kid["Parent_Phone"].strip()
+                target_rows = find_rows("Students", 5, parent_phone)
+                if not target_rows:
+                    st.error("Student record Google Sheet mein nahi mila.")
+                else:
+                    for r in target_rows:
+                        update_cells("Students", r, {"Parent_PIN": hashed})
+                    st.cache_data.clear()
+                    st.success("PIN successfully update ho gaya! Agli baar login ke liye naya PIN use karein.")
+            except Exception as e:
+                st.error(f"PIN update fail ho gaya: {e}")
 
 
 # ---------------------------------------------------------------- exams (with proctoring)
@@ -1577,7 +1266,9 @@ st.caption(
     + (f" · {kid['Branch']}" if kid["Branch"].strip() else "")
 )
 
-t_att, t_fee, t_prog, t_exam, t_not = st.tabs(["📅 Attendance", "💰 Fees", "📈 Progress", "📝 Exams", "📢 Notices"])
+t_att, t_fee, t_prog, t_exam, t_not, t_set = st.tabs(
+    ["📅 Attendance", "💰 Fees", "📈 Progress", "📝 Exams", "📢 Notices", "⚙️ Settings"]
+)
 with t_att:
     attendance_view(sid)
 with t_fee:
@@ -1588,7 +1279,328 @@ with t_exam:
     exams_view(kid)
 with t_not:
     notices_view(kid)
+with t_set:
+    settings_view(kid)
 
 ask_teacher(kid)
 st.caption(f"Data refreshes every minute. · Version {APP_VERSION}")
 footer()
+
+# Parent Login Gate (with 24-hour cookie session)
+# ----------------------------------------------------------------------------
+cookie_manager = stx.CookieManager(key="aim_parent_cookies")
+
+
+def parent_gate(students_df: pd.DataFrame):
+    if st.session_state.get("parent_phone"):
+        return st.session_state["parent_phone"]
+
+    # Check saved cookie
+    saved_phone = cookie_manager.get("aim_parent_phone")
+    saved_tok = cookie_manager.get("aim_parent_token")
+    if saved_phone and saved_tok:
+        match = students_df[students_df["Parent_Phone"].str.strip() == str(saved_phone).strip()]
+        if not match.empty:
+            stored_pin = match.iloc[0]["Parent_PIN"].strip()
+            if stored_pin and hmac.compare_digest(str(saved_tok), _cookie_token(str(saved_phone).strip(), stored_pin)):
+                st.session_state["parent_phone"] = str(saved_phone).strip()
+                return st.session_state["parent_phone"]
+
+    header("Parent Portal Login")
+    with st.form("parent_login"):
+        phone = st.text_input("Registered Parent Mobile Number (10 digits)", max_chars=10)
+        pin = st.text_input("Login PIN / Password", type="password", max_chars=10)
+        go = st.form_submit_button("Login")
+
+    if go:
+        ph = phone.strip()
+        pn = pin.strip()
+        if not re.fullmatch(r"\d{10}", ph):
+            st.error("Please enter a valid 10-digit mobile number.")
+        else:
+            match = students_df[students_df["Parent_Phone"].str.strip() == ph]
+            if match.empty:
+                st.error("Is mobile number se koi student registered nahi hai.")
+            else:
+                stored_pin = match.iloc[0]["Parent_PIN"].strip()
+                if not stored_pin:
+                    st.error("Aapka PIN abhi set nahi hua hai. Kripya coaching office se sampark karein.")
+                elif _verify_pin(pn, stored_pin):
+                    st.session_state["parent_phone"] = ph
+                    cookie_manager.set("aim_parent_phone", ph, expires_at=datetime.now() + timedelta(hours=24))
+                    cookie_manager.set("aim_parent_token", _cookie_token(ph, stored_pin), expires_at=datetime.now() + timedelta(hours=24))
+                    st.rerun()
+                else:
+                    time.sleep(1.0)
+                    st.error("Galat PIN. Kripya dobara koshish karein.")
+    st.stop()
+
+
+# ----------------------------------------------------------------------------
+# Pages
+# ----------------------------------------------------------------------------
+def page_overview(student, att_df, marks_df, fees_df):
+    sid = student["Student_ID"]
+    name = student["Name"]
+    st.subheader(f"👋 {name}")
+    st.caption(f"ID: {sid} · Batch: {student['Batch']}" + (f" · {student['Branch']}" if student['Branch'].strip() else ""))
+
+    # Attendance summary
+    a = att_df[att_df["Student_ID"] == sid]
+    total_days = len(a)
+    present_days = int((a["Status"] == "Present").sum()) if total_days else 0
+    att_pct = f"{present_days / total_days * 100:.1f}%" if total_days else "—"
+
+    # Marks summary
+    m = marks_df[marks_df["Student_ID"] == sid].copy()
+    m["Marks_Obtained"] = pd.to_numeric(m["Marks_Obtained"], errors="coerce")
+    m["Total_Marks"] = pd.to_numeric(m["Total_Marks"], errors="coerce")
+    m = m.dropna(subset=["Marks_Obtained", "Total_Marks"])
+    m = m[m["Total_Marks"] > 0]
+    overall_pct = f"{m['Marks_Obtained'].sum() / m['Total_Marks'].sum() * 100:.1f}%" if not m.empty else "—"
+
+    # Fees summary
+    total_fee = num(student["Total_Fee"])
+    paid_fee = float(sum(num(x) for x in fees_df.loc[fees_df["Student_ID"] == sid, "Amount_Paid"]))
+    rem_fee = max(total_fee - paid_fee, 0.0)
+
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Attendance", att_pct)
+    c2.metric("Overall Marks", overall_pct)
+    c3.metric("Fee Pending", money(rem_fee) if total_fee > 0 else "—")
+
+    # Today's attendance badge
+    td = a[a["Date"] == today_iso()]
+    if not td.empty:
+        status = td.iloc[-1]["Status"]
+        cls = "b-green" if status == "Present" else "b-red"
+        st.markdown(f"**Aaj ki Attendance:** <span class='badge {cls}'>{html.escape(status)}</span>", unsafe_allow_html=True)
+    else:
+        st.markdown("**Aaj ki Attendance:** <span class='badge b-grey'>Not marked yet</span>", unsafe_allow_html=True)
+
+
+def page_attendance(student, att_df):
+    st.subheader("📅 Attendance History")
+    sid = student["Student_ID"]
+    a = att_df[att_df["Student_ID"] == sid].copy()
+    if a.empty:
+        st.info("Abhi koi attendance record nahi hai.")
+        return
+    a = a.sort_values("Date", ascending=False)
+    total_days = len(a)
+    present_days = int((a["Status"] == "Present").sum())
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Total Days", total_days)
+    c2.metric("Present", present_days)
+    c3.metric("Absent", total_days - present_days)
+    st.dataframe(a[["Date", "Status"]], hide_index=True, use_container_width=True)
+
+
+def page_marks(student, marks_df):
+    st.subheader("📝 Test Marks")
+    sid = student["Student_ID"]
+    m = marks_df[marks_df["Student_ID"] == sid].copy()
+    if m.empty:
+        st.info("Abhi koi test marks record nahi hain.")
+        return
+    m["Marks_Obtained"] = pd.to_numeric(m["Marks_Obtained"], errors="coerce")
+    m["Total_Marks"] = pd.to_numeric(m["Total_Marks"], errors="coerce")
+    m = m.dropna(subset=["Marks_Obtained", "Total_Marks"])
+    m["Percent"] = (m["Marks_Obtained"] / m["Total_Marks"] * 100).round(1)
+    m = m.sort_values("Date", ascending=False)
+    st.dataframe(
+        m[["Date", "Test_Name", "Subject", "Marks_Obtained", "Total_Marks", "Percent"]],
+        hide_index=True,
+        use_container_width=True,
+    )
+
+
+def page_answer_sheets(student, sheets_df):
+    st.subheader("📄 Checked Answer Sheets")
+    sid = student["Student_ID"]
+    s_df = sheets_df[sheets_df["Student_ID"] == sid].copy()
+    if s_df.empty:
+        st.info("Abhi koi checked answer sheet upload nahi hui hai.")
+        return
+    s_df = s_df.sort_values("Date", ascending=False)
+    for _, row in s_df.iterrows():
+        with st.expander(f"📄 {row['Test_Name']} ({row['Subject']}) · {row['Marks_Obtained']}/{row['Total_Marks']} · {row['Date']}"):
+            if row["Feedback"].strip():
+                st.info(f"**Teacher Feedback:** {row['Feedback']}")
+            # Question-wise breakdown
+            try:
+                q_list = json.loads(row["Question_JSON"]) if row["Question_JSON"].strip() else []
+                if q_list:
+                    st.markdown("**Question-wise Marks:**")
+                    st.dataframe(pd.DataFrame(q_list), hide_index=True, use_container_width=True)
+            except Exception:
+                pass
+            # Uploaded photos from GCS
+            try:
+                urls = json.loads(row["Photo_URLs"]) if row["Photo_URLs"].strip() else []
+                for idx, u in enumerate(urls, start=1):
+                    st.image(u, caption=f"Page {idx}", use_container_width=True)
+            except Exception:
+                st.caption("Photos load karne mein dikkat aayi.")
+
+
+def page_fees(student, fees_df):
+    st.subheader("💰 Fees Status")
+    sid = student["Student_ID"]
+    total = num(student["Total_Fee"])
+    ph = fees_df[fees_df["Student_ID"] == sid].copy()
+    paid = float(sum(num(x) for x in ph["Amount_Paid"]))
+    rem = max(total - paid, 0.0)
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Total Fee", money(total) if total > 0 else "—")
+    c2.metric("Paid", money(paid))
+    c3.metric("Remaining", money(rem) if total > 0 else "—")
+    if ph.empty:
+        st.info("Abhi koi fee payment record nahi hai.")
+    else:
+        st.dataframe(ph[["Date", "Amount_Paid", "Receipt_No", "Note"]], hide_index=True, use_container_width=True)
+
+
+def page_notices(student, notices_df):
+    st.subheader("📢 Notices & Schedule")
+    batch = student["Batch"].strip()
+    today = today_iso()
+    if notices_df.empty:
+        st.info("Abhi koi notice nahi hai.")
+        return
+    n = notices_df[
+        (notices_df["Batch"].str.strip().isin(["All batches", batch, ""]))
+        & ((notices_df["Valid_Till"].str.strip() == "") | (notices_df["Valid_Till"].str.strip() >= today))
+    ].iloc[::-1]
+    if n.empty:
+        st.info("Aapki batch ke liye abhi koi active notice nahi hai.")
+        return
+    for _, row in n.iterrows():
+        with st.container(border=True):
+            st.markdown(
+                f"**{html.escape(row['Title'])}**<br>"
+                f"<span class='sub'>{html.escape(row['Type'])} · {html.escape(row['Date'])}</span>",
+                unsafe_allow_html=True,
+            )
+            if row["Message"].strip():
+                st.write(row["Message"])
+
+
+def page_settings(parent_phone: str):
+    st.subheader("⚙️ Settings")
+    st.markdown("**🔑 Change Login PIN**")
+    st.caption("Apna current PIN daal kar naya 6-digit PIN set karein. Yeh change aapke sabhi registered bachon (siblings) ke login par apply hoga.")
+
+    with st.form("change_parent_pin", clear_on_submit=True):
+        cur_pin = st.text_input("Current PIN", type="password", max_chars=10)
+        new_pin = st.text_input("New PIN (6 digits)", type="password", max_chars=6)
+        confirm_pin = st.text_input("Confirm New PIN", type="password", max_chars=6)
+        ok = st.form_submit_button("Update PIN")
+
+    if ok:
+        ws = get_ws("Students")
+        all_vals = ws.get_all_values()
+        if not all_vals:
+            st.error("Sheet khali hai.")
+            return
+        headers = all_vals[0]
+        ph_idx = headers.index("Parent_Phone")
+        pin_idx = headers.index("Parent_PIN")
+
+        matched_rows = [
+            i + 1
+            for i, r in enumerate(all_vals[1:], start=1)
+            if len(r) > ph_idx and r[ph_idx].strip() == parent_phone
+        ]
+        if not matched_rows:
+            st.error("Account nahi mila.")
+            return
+
+        first_row = all_vals[matched_rows[0] - 1]
+        stored_pin = first_row[pin_idx].strip() if len(first_row) > pin_idx else ""
+
+        if not _verify_pin(cur_pin.strip(), stored_pin):
+            st.error("Current PIN galat hai.")
+        elif not re.fullmatch(r"\d{6}", new_pin.strip()):
+            st.error("New PIN exactly 6 digits ka hona chahiye (sirf numbers).")
+        elif new_pin.strip() != confirm_pin.strip():
+            st.error("New PIN aur Confirm New PIN match nahi kar rahe.")
+        else:
+            hashed = _hash_pin(new_pin.strip())
+            ws.batch_update(
+                [{"range": rowcol_to_a1(r, pin_idx + 1), "values": [[hashed]]} for r in matched_rows]
+            )
+            cookie_manager.set("aim_parent_token", _cookie_token(parent_phone, hashed), expires_at=datetime.now() + timedelta(hours=24))
+            st.cache_data.clear()
+            st.success("✅ PIN successfully update ho gaya! Agli baar naye PIN se login karein.")
+
+    st.markdown("---")
+    if st.button("🔄 Refresh Data"):
+        st.cache_data.clear()
+        st.rerun()
+    st.caption(f"App version: {APP_VERSION}")
+
+
+# ----------------------------------------------------------------------------
+# Main App
+# ----------------------------------------------------------------------------
+students_df = load_sheet("Students")
+parent_phone = parent_gate(students_df)
+
+my_kids = students_df[students_df["Parent_Phone"].str.strip() == parent_phone].reset_index(drop=True)
+if my_kids.empty:
+    st.error("Is number se koi student record nahi mila.")
+    st.stop()
+
+top, out = st.columns([4, 1])
+with top:
+    header("Parent Portal")
+if out.button("Logout"):
+    try:
+        cookie_manager.delete("aim_parent_phone")
+        cookie_manager.delete("aim_parent_token")
+    except Exception:
+        pass
+    st.session_state.clear()
+    st.rerun()
+
+if len(my_kids) > 1:
+    kid_map = {f"{r['Name']} ({r['Batch']})": idx for idx, r in my_kids.iterrows()}
+    pick_kid = st.selectbox("Select Student", list(kid_map.keys()))
+    student = my_kids.iloc[kid_map[pick_kid]]
+else:
+    student = my_kids.iloc[0]
+
+att_df = load_sheet("Attendance")
+marks_df = load_sheet("Marks")
+fees_df = load_sheet("Fees")
+notices_df = load_sheet("Notices")
+sheets_df = load_sheet("AnswerSheets")
+
+PAGES = [
+    "🏠 Overview",
+    "📄 Answer Sheets",
+    "📅 Attendance",
+    "📝 Marks",
+    "💰 Fees",
+    "📢 Notices",
+    "⚙️ Settings",
+]
+page = st.radio("Menu", PAGES, horizontal=True, key="parent_page", label_visibility="collapsed")
+
+if page == PAGES[0]:
+    page_overview(student, att_df, marks_df, fees_df)
+elif page == PAGES[1]:
+    page_answer_sheets(student, sheets_df)
+elif page == PAGES[2]:
+    page_attendance(student, att_df)
+elif page == PAGES[3]:
+    page_marks(student, marks_df)
+elif page == PAGES[4]:
+    page_fees(student, fees_df)
+elif page == PAGES[5]:
+    page_notices(student, notices_df)
+elif page == PAGES[6]:
+    page_settings(parent_phone)
+
+st.caption(f"App version: {APP_VERSION}")
