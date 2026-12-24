@@ -30,7 +30,7 @@ import extra_streamlit_components as stx
 # ----------------------------------------------------------------------------
 INSTITUTE = "AIM IIT MEDICAL"
 SCHEMA_VERSION = 10  # bumped for AnswerSheets tab
-APP_VERSION = "2026-12-22 · v14 (gcs-upload + gemini-3.5-flash-lite)"
+APP_VERSION = "2026-12-24 · v15 (camera-upload + auto-compress + gcs)"
 SHEET_NAME = "Student_CRM_DB"
 SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
@@ -550,11 +550,20 @@ def parent_app_url():
 # ----------------------------------------------------------------------------
 # AI Check & Google Cloud Storage (GCS) Upload Helpers
 # ----------------------------------------------------------------------------
-def _compress_for_ai_and_drive(uploaded_file, max_size=(1280, 1280), quality=80):
+def _compress_for_ai_and_drive(uploaded_file, max_size=(1280, 1280), quality=75, max_bytes=900_000):
     img = Image.open(uploaded_file).convert("RGB")
     img.thumbnail(max_size)
+    q = quality
+    while q >= 35:
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=q, optimize=True)
+        data = buf.getvalue()
+        if len(data) <= max_bytes:
+            return data
+        q -= 10
+    img.thumbnail((960, 960))
     buf = io.BytesIO()
-    img.save(buf, format="JPEG", quality=quality)
+    img.save(buf, format="JPEG", quality=45, optimize=True)
     return buf.getvalue()
 
 
@@ -944,19 +953,39 @@ def page_ai_check():
         label = f"{i}. {name} ({sid})" + ("  ✅ Saved" if saved_flag else "")
 
         with st.expander(label):
+            cam_pic = st.camera_input(f"📸 {name} ki sheet ki photo khinchein (optional)", key=f"aibcam_{sid}")
+            if cam_pic:
+                cam_list = st.session_state.setdefault(f"aib_cam_list_{sid}", [])
+                h = hashlib.md5(cam_pic.getvalue()).hexdigest()
+                if h not in [x[0] for x in cam_list]:
+                    cam_list.append((h, cam_pic.getvalue()))
+                    st.success(f"Camera se Page {len(cam_list)} add ho gaya!")
+
+            saved_cam_pages = st.session_state.get(f"aib_cam_list_{sid}", [])
+            if saved_cam_pages:
+                st.caption(f"Camera se jude pages: {len(saved_cam_pages)}")
+                if st.button("🗑️ Camera pages clear karein", key=f"aibcamclr_{sid}"):
+                    st.session_state[f"aib_cam_list_{sid}"] = []
+                    st.rerun()
+
             t_files = st.file_uploader(
-                f"{name} ki answer sheet pages (5–10 photos)",
+                f"Ya gallery se {name} ki photos chunein (5–10 photos)",
                 type=["jpg", "jpeg", "png"],
                 accept_multiple_files=True,
                 key=f"aibf_{sid}",
             )
             if st.button("🤖 Check with AI", key=f"aibbtn_{sid}"):
-                if not t_files:
-                    st.error("Kam se kam 1 photo upload karein.")
+                total_inputs = len(t_files or []) + len(saved_cam_pages)
+                if total_inputs == 0:
+                    st.error("Kam se kam 1 photo camera se khinchein ya gallery se upload karein.")
                 else:
                     try:
-                        with st.spinner(f"{name} ke {len(t_files)} pages check ho rahe hain..."):
-                            p_bytes = [_compress_for_ai_and_drive(f) for f in t_files]
+                        with st.spinner(f"{name} ke {total_inputs} pages check ho rahe hain..."):
+                            p_bytes = []
+                            for _, raw_b in saved_cam_pages:
+                                p_bytes.append(_compress_for_ai_and_drive(io.BytesIO(raw_b)))
+                            for f in (t_files or []):
+                                p_bytes.append(_compress_for_ai_and_drive(f))
                             res = ai_evaluate_pages(p_bytes, t_key.strip(), t_max, key_bytes, key_mime)
                             st.session_state[f"aibres_{sid}"] = {
                                 "photos": p_bytes,
@@ -1009,6 +1038,8 @@ def page_ai_check():
                             )
                             st.cache_data.clear()
                             del st.session_state[f"aibres_{sid}"]
+                            if f"aib_cam_list_{sid}" in st.session_state:
+                                del st.session_state[f"aib_cam_list_{sid}"]
                             st.session_state[f"aisaved_{t_name.strip()}_{sid}"] = True
                             flash(f"{name} ke marks ({f_marks}/{t_max}) aur answer sheet save ho gayi!")
                             st.rerun()
